@@ -304,7 +304,24 @@ function browserListen() {
 }
 
 // ---------------------------------------------------------------- the question round trip
+// Two cases: a static public demo with no backend at all, or a real server started without API keys
+// (e.g. `docker compose up` with no .env). Both show the demo video; the wording says which it is.
+function showDemo(speak) {
+  const card = document.getElementById("demoCard");
+  if (state.demoReason === "no_keys") {
+    document.getElementById("demoTitle").textContent = "API keys not set";
+    document.getElementById("demoText").textContent =
+      "Netra's server is running, but no vision key is set, so it can't answer yet. Add GEMINI_API_KEY (and DEEPGRAM_API_KEY for voice) to backend/.env and restart. Meanwhile, watch the demo to see it answer for real.";
+  }
+  card.hidden = false;
+  caption("");
+  if (speak) speakBrowser(state.demoReason === "no_keys"
+    ? "Netra is running, but its API keys are not set. Watch the demo video on screen to see it answer."
+    : "This is a demo of Netra. Its speech and vision models aren't connected on this link. Watch the demo video on screen to see it answer.", "en-IN");
+}
+
 async function ask({ audio = null, text = "", language = "", requireWake = false, retry = 0 }) {
+  if (state.demo) return showDemo(false);
   if (state.busy) return;
   state.busy = true;
   if (!requireWake) setPhase("thinking");
@@ -439,6 +456,7 @@ function highlightMemory(id) {
 
 // ---------------------------------------------------------------- input wiring
 function onTalkPress() {
+  if (state.demo) return showDemo(false);
   if (state.phase === "speaking") { stopSpeaking(); return; } // barge-in
   if (state.busy || state.phase === "thinking") return;
   if (!state.serverSpeech) {
@@ -568,11 +586,19 @@ async function boot() {
   earCtx = new AudioContext(); // unlock audio inside the gesture
   speechSynthesis?.getVoices();
 
-  const health = await fetch("/api/health").then((r) => r.json()).catch((e) => {
-    console.error("Netra health check failed", e); return null;
+  const health = await fetch("/api/health").then((r) => (r.ok ? r.json() : null)).catch((e) => {
+    console.warn("Netra health check failed", e); return null;
   });
-  if (!health) {
-    sayError("Netra's server isn't running. Start the backend and reload this page.");
+  // No AI backend on this link (public demo build, or a server without keys): show the demo video instead.
+  if (!health || !health.vision) {
+    state.demo = true;
+    state.demoReason = health ? "no_keys" : "no_backend";
+    els.pillVision.textContent = health ? "vision: key not set" : "vision: demo (not connected)";
+    els.pillVision.className = "pill bad";
+    els.pillSpeech.textContent = health ? "hear: " + health.stt : "hear: demo (not connected)";
+    await startCamera();
+    setPhase("idle");
+    showDemo(true);
     return;
   }
   state.serverSpeech = health.stt !== "browser"; // server does speech-to-text (Sarvam or Deepgram)
@@ -593,10 +619,6 @@ async function boot() {
   }
   loadMemory();
   setPhase("idle");
-  if (!health.vision) {
-    sayError("Netra can't see yet: the server has no vision API key. Add it to backend slash dot env and restart.");
-    return;
-  }
   ear.saved();
   say("Netra is ready. Tap anywhere and ask.", "en-IN");
 }

@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='12' y='4' width='40' height='56' rx='14' fill='%23141414'/><circle cx='32' cy='22' r='8' fill='%23333'/><circle cx='32' cy='38' r='3' fill='%23ff3d2e'/></svg>" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;600;800&family=Doto:wght@900&family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+Kannada:wght@400;700&family=Noto+Sans+Devanagari:wght@400;700&display=swap" />
-  <link rel="stylesheet" href="/styles.css?v=20261130e" />
+  <link rel="stylesheet" href="/styles.css?v=20261130j" />
 </head>
 <body>
   <!-- First tap unlocks mic, camera and audio (browsers require a gesture). -->
@@ -32,6 +32,13 @@
         <canvas id="boxes" class="boxes" aria-hidden="true"></canvas>
         <div id="guideBadge" class="guide-badge" hidden>Guide · <span id="guideInfo">loading detector…</span></div>
         <div id="caption" class="caption" aria-live="polite"></div>
+        <div id="demoCard" class="demo-card" hidden role="dialog" aria-labelledby="demoTitle">
+          <span class="demo-eyebrow">Demo build</span>
+          <h2 id="demoTitle">Netra can't answer live on this link</h2>
+          <p id="demoText">Netra's speech and vision models are heavy, so they aren't connected on this public demo. Watch the demo to see it answer for real, in Kannada, Hindi and English.</p>
+          <video id="demoVideo" controls playsinline preload="metadata" poster="https://netra-livid.vercel.app/netra-demo-poster.jpg" src="https://netra-livid.vercel.app/netra-demo.mp4"></video>
+          <div class="demo-actions"><a class="demo-btn" href="https://netra-livid.vercel.app/netra-demo.mp4" target="_blank" rel="noopener">Open the video</a><a class="demo-link" href="/">Back to home</a></div>
+        </div>
       </div>
 
       <div class="controls">
@@ -91,7 +98,7 @@
   </div>
 
   <canvas id="canvas" hidden></canvas>
-  <script src="/app.js?v=20261130i"></script>
+  <script src="/app.js?v=20261130l"></script>
   <script type="module" src="/guide.js?v=20261130i"></script>
 </body>
 </html>

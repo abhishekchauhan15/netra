@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BACKEND_DIR / ".env", extra="ignore")
 
     # ---- Vision + reasoning: which provider looks at the frame and answers.
-    netra_vision_provider: Literal["claude", "openai", "gemini"] = "claude"
+    netra_vision_provider: Literal["claude", "openai", "gemini"] = "gemini"
 
     # Claude
     anthropic_api_key: str = ""
@@ -41,7 +41,7 @@ class Settings(BaseSettings):
 
     # ---- Speech: "sarvam" (STT + TTS), "deepgram_elevenlabs" (Deepgram STT + ElevenLabs TTS),
     # or "browser" (the page does both itself).
-    netra_speech_provider: Literal["sarvam", "deepgram_elevenlabs", "browser"] = "sarvam"
+    netra_speech_provider: Literal["sarvam", "deepgram_elevenlabs", "browser"] = "deepgram_elevenlabs"
 
     sarvam_api_key: str = ""
     sarvam_stt_model: str = "saaras:v4"
