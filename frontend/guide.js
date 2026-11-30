@@ -14,6 +14,8 @@ const GLOBAL_GAP_MS = 3500;
 // Trackers re-number objects when the view changes (measured: "person ahead" repeated every 2 s), so also
 // remember WHAT was said WHERE and stay quiet about that combination for a while.
 const SAME_NEWS_MS = { danger: 5000, steer: 7000, info: 9000 };
+// After this long with nothing near the walking path, say so: silence alone doesn't tell a blind walker it's clear.
+const ALL_CLEAR_MS = 12000;
 
 // COCO classes worth telling a walking person about -> spoken kind
 const WATCH = {
@@ -46,6 +48,7 @@ const T = {
   close: { en: "Stop. {L} very close {Z}.", hi: "रुकिए, {Z} {L} बहुत पास है।", kn: "ನಿಲ್ಲಿ, {Z} {L} ತುಂಬಾ ಹತ್ತಿರ ಇದೆ." },
   steer: { en: "{L} ahead, move a bit {D}.", hi: "सामने {L}, थोड़ा {D} चलिए।", kn: "ಮುಂದೆ {L}, ಸ್ವಲ್ಪ {D} ಸರಿಯಿರಿ." },
   info: { en: "{L} {Z}.", hi: "{Z} {L}।", kn: "{Z} {L}." },
+  clear: { en: "Path ahead is clear, keep walking.", hi: "आगे रास्ता साफ़ है, चलते रहिए।", kn: "ಮುಂದೆ ದಾರಿ ಖಾಲಿ ಇದೆ, ನಡೆಯುತ್ತಾ ಇರಿ." },
 };
 const fill = (tpl, lang, v) => {
   // English labels are lowercase inside a sentence ("Careful, car coming") and capitalised at its start.
@@ -138,6 +141,11 @@ function tick(s) {
   }
   updateTracks(s, seen, now);
   draw(s, W, H);
+  if (s.pendingScene && !s.isSpeaking() && !s.userBusy()) {
+    const { text, until } = s.pendingScene;
+    s.pendingScene = null;
+    if (now < until) { s.lastSceneText = text; s.lastAlertAt = now; s.speak(text, false); }
+  }
   decide(s, now);
   maybeScene(s, now);
 }
@@ -211,8 +219,20 @@ function decide(s, now) {
     return;
   }
 
+  // 4 (checked last). Nothing close in the path for a while: reassure them it's clear.
+  const pathBusy = s.tracks.some((t) => t.stable && t.zone === "ahead" && (t.close || t.approaching || t.h > 0.3));
+  if (!pathBusy && now - s.lastAlertAt > ALL_CLEAR_MS && now - (s.lastClearAt ?? 0) > ALL_CLEAR_MS && !s.isSpeaking()) {
+    s.lastClearAt = now;
+    s.lastAlertAt = now;
+    s.speak(T.clear[lang], false);
+    return;
+  }
+
   // 3. something new ahead or approaching from a side: one short heads-up
-  const info = ready.filter((t) => (t.zone === "ahead" || t.approaching) && fresh(s, now, "info", t)).sort((a, b) => b.area - a.area)[0];
+  // People at the sides are normal on a footpath (measured: "person on your right" every few seconds was noise):
+  // mention people only in the walking path; vehicles from any side when they come closer.
+  const info = ready.filter((t) => (t.zone === "ahead" || (t.approaching && VEHICLES.has(t.kind))) && fresh(s, now, "info", t))
+    .sort((a, b) => b.area - a.area)[0];
   // only things near enough to matter (or coming closer); far-away people and cars are just noise
   if (info && (info.approaching || info.h > 0.25) && (VEHICLES.has(info.kind) || info.kind === "person" || info.h > 0.3)) {
     told(s, now, "info", info);
@@ -225,10 +245,9 @@ async function maybeScene(s, now) {
   s.sceneBusy = true; s.lastScene = now;
   try {
     const text = (await s.sceneTick(s.lastSummary)).trim();
-    if (run === s && text && text !== s.lastSceneText && !s.isSpeaking() && !s.userBusy()) {
-      s.lastSceneText = text;
-      s.lastAlertAt = performance.now();
-      s.speak(text, false);
+    if (run === s && text && text !== s.lastSceneText) {
+      // If Netra is mid-sentence, keep it for a few seconds and say it as soon as there's a gap.
+      s.pendingScene = { text, until: performance.now() + 5000 };
     }
   } catch (e) {
     console.warn("Netra guide: walking instruction failed", e);

@@ -210,7 +210,7 @@ function onAudio(input) {
   vad.chunks.push(frame);
   els.ring.style.setProperty("--lvl", String(1 + Math.min(rms * 12, 0.8)));
   const elapsed = performance.now() - vad.startedAt;
-  if (rms > threshold()) { vad.speechMs += ms; vad.silentMs = 0; }
+  if (rms > threshold()) { vad.speechMs += ms; vad.silentMs = 0; if (vad.speechMs > 300 && !vad.speechAt) vad.speechAt = performance.now(); }
   else vad.silentMs += ms;
 
   if (vad.speechMs > VAD.MIN_SPEECH_MS && vad.silentMs > VAD.SILENCE_END_MS) endUtterance();
@@ -220,7 +220,7 @@ function onAudio(input) {
 const threshold = () => Math.max(0.018, vad.floor * 3);
 
 function beginUtterance(withEarcon = true) {
-  vad.active = true; vad.chunks = [...vad.preroll]; vad.silentMs = 0; vad.speechMs = 0;
+  vad.active = true; vad.chunks = [...vad.preroll]; vad.silentMs = 0; vad.speechMs = 0; vad.speechAt = 0;
   vad.startedAt = performance.now();
   setPhase("listening");
   if (withEarcon) ear.listen();
@@ -508,6 +508,9 @@ function setMode(mode, { announce = false } = {}) {
 }
 
 // ---------------------------------------------------------------- guide mode
+// The user is really talking to Netra: real speech has started, and it hasn't run on for so long that it must be
+// street noise (a question is a few seconds; a recording that keeps "speaking" past 6 s is traffic or chatter).
+const userSpeaking = () => vad.active && vad.speechAt > 0 && performance.now() - vad.speechAt < 6000;
 async function startGuide() {
   if (state.uploadedImage) {
     setMode("tap");
@@ -530,7 +533,9 @@ async function startGuide() {
       lang: langKey,
       isSpeaking: () => selfSound.talking > 0,
       // the user is talking to Netra or waiting for its answer: hold everything except danger warnings
-      userBusy: () => vad.active || state.busy || state.phase === "thinking",
+      // Only real speech (or a pending answer) holds guidance back: street noise alone keeps the recorder
+      // "active" (measured 2026-11-30: it starved every walking instruction for a whole 35 s walk).
+      userBusy: () => userSpeaking() || state.busy || state.phase === "thinking",
       speak: guideSpeak,
       buzz,
       sceneTick: guideScene,
@@ -558,7 +563,7 @@ function stopGuide(announce) {
 
 function guideSpeak(text, urgent) {
   if (state.mode !== "guide") return;
-  if (!urgent && (vad.active || state.busy)) return; // don't talk over the user's question
+  if (!urgent && (userSpeaking() || state.busy)) return; // don't talk over the user's question
   if (urgent && selfSound.talking > 0 && "speechSynthesis" in window) speechSynthesis.cancel();
   else if (selfSound.talking > 0) return; // never talk over a sentence that's still playing
   caption(text);
