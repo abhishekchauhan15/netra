@@ -1,0 +1,243 @@
+import base64
+import json
+from types import SimpleNamespace
+
+import anthropic
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main, speech, vision
+from app.config import settings
+from app.memory import MemoryStore
+
+JPEG = base64.b64encode(b"\xff\xd8\xff\xe0" + b"0" * 100).decode()
+
+
+def claude_reply(**over):
+    data = {
+        "reply": "ಐನೂರು ರೂಪಾಯಿ ನೋಟು.",
+        "reply_language": "kn-IN",
+        "status": "answered",
+        "intent": "money",
+        "scene": "one 500 rupee note held in hand",
+        "details": [{"label": "Total", "value": "₹500"}],
+        "remember_label": "",
+        "remember_description": "",
+        "memory_match": "",
+    }
+    data.update(over)
+    return data
+
+
+class FakeClaude:
+    """Stands in for AsyncAnthropic; records each request."""
+
+    def __init__(self, data=None, exc=None, stop_reason="end_turn"):
+        self.data, self.exc, self.stop_reason, self.calls = data, exc, stop_reason, []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+        self.messages = SimpleNamespace(create=self._create)
+
+    async def _create(self, **kw):
+        self.calls.append(kw)
+        if self.exc:
+            raise self.exc
+        return SimpleNamespace(
+            stop_reason=self.stop_reason,
+            content=[SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=json.dumps(self.data))],
+            model=kw["model"],
+            _request_id="req_test",
+        )
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "memory", MemoryStore(tmp_path / "memory.json"))
+    main.sessions.clear()
+    # Tests never use real providers, whatever backend/.env says.
+    monkeypatch.setattr(settings, "netra_vision_provider", "claude")
+    monkeypatch.setattr(settings, "netra_speech_provider", "sarvam")
+    for k in ("openai_api_key", "deepgram_api_key", "elevenlabs_api_key", "sarvam_api_key"):
+        monkeypatch.setattr(settings, k, "")
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-key")
+    return TestClient(main.app)
+
+
+def use_claude(monkeypatch, fake):
+    monkeypatch.setattr(vision, "get_client", lambda: fake)
+    return fake
+
+
+def test_money_question_with_frame(client, monkeypatch):
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply()))
+    r = client.post("/api/ask", data={"session_id": "s1", "text": "idu eshtu rupayi?", "image": JPEG})
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert b["reply"] == "ಐನೂರು ರೂಪಾಯಿ ನೋಟು." and b["intent"] == "money" and b["audio_mp3_b64"] is None
+    req = fake.calls[0]
+    assert req["model"] == "claude-opus-5-5"
+    assert req["fallbacks"] == "default" and req["betas"] == ["server-side-fallback-2026-07-01"]
+    assert req["output_config"]["format"]["type"] == "json_schema"
+    content = req["messages"][-1]["content"]
+    assert content[0]["type"] == "image" and content[0]["source"]["data"] == JPEG
+    assert "idu eshtu rupayi?" in content[1]["text"] and "IST" in content[1]["text"]
+
+
+def test_follow_up_carries_history(client, monkeypatch):
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply()))
+    client.post("/api/ask", data={"session_id": "s2", "text": "what is this bill?", "image": JPEG})
+    client.post("/api/ask", data={"session_id": "s2", "text": "just read the amount due"})
+    msgs = fake.calls[1]["messages"]
+    assert msgs[0] == {"role": "user", "content": "what is this bill?"}
+    assert json.loads(msgs[1]["content"])["scene"] == "one 500 rupee note held in hand"
+    assert "No camera frame" in msgs[-1]["content"][0]["text"]
+
+
+def test_remember_then_match_then_forget(client, monkeypatch):
+    use_claude(monkeypatch, FakeClaude(claude_reply(
+        intent="remember", remember_label="subah ki BP goli", remember_description="Telma 40 strip, green foil",
+        reply="ठीक है, याद रखा।", reply_language="hi-IN")))
+    b = client.post("/api/ask", data={"session_id": "s3", "text": "yaad rakho ye meri subah ki BP goli hai",
+                                      "image": JPEG, "thumb": JPEG}).json()
+    item_id = b["remembered"]["id"]
+    items = client.get("/api/memory").json()["items"]
+    assert items[0]["label"] == "subah ki BP goli" and items[0]["thumb"] == JPEG
+
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply(intent="medicine", memory_match=item_id)))
+    b = client.post("/api/ask", data={"session_id": "s3", "text": "yeh kaunsi dawai hai", "image": JPEG}).json()
+    assert b["memory_match"] == item_id
+    assert "Telma 40 strip" in fake.calls[0]["system"][1]["text"]
+
+    use_claude(monkeypatch, FakeClaude(claude_reply(intent="forget", memory_match=item_id)))
+    b = client.post("/api/ask", data={"session_id": "s3", "text": "forget my BP tablet"}).json()
+    assert b["forgotten"] == item_id and client.get("/api/memory").json()["items"] == []
+
+
+def test_hands_free_ignores_chatter_without_wake_word(client, monkeypatch):
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply()))
+    b = client.post("/api/ask", data={"session_id": "s4", "text": "bhaiya do sau ka recharge", "require_wake": "true"}).json()
+    assert b == {"ignored": True, "reason": "no_wake_word", "transcript": "bhaiya do sau ka recharge", "heard_language": ""}
+    assert fake.calls == []
+    for said in ["Netra, idu eshtu rupayi?", "नेत्रा यह कौन सी दवाई है", "ನೇತ್ರ ಈ ಬಸ್ ಎಲ್ಲಿಗೆ", "nethra read this"]:
+        b = client.post("/api/ask", data={"session_id": "s4", "text": said, "require_wake": "true"}).json()
+        assert "reply" in b, said
+
+
+def test_no_key_gives_actionable_503(client, monkeypatch):
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    monkeypatch.setattr(vision, "_claude", None)
+    r = client.post("/api/ask", data={"session_id": "s5", "text": "hello"})
+    assert r.status_code == 503 and "ANTHROPIC_API_KEY" in r.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("exc,status,needle", [
+    (anthropic.RateLimitError("rl", response=httpx.Response(429, request=httpx.Request("POST", "http://x")), body=None), 429, "too many"),
+    (anthropic.APIConnectionError(request=httpx.Request("POST", "http://x")), 503, "internet"),
+])
+def test_claude_errors_are_readable(client, monkeypatch, exc, status, needle):
+    use_claude(monkeypatch, FakeClaude(exc=exc))
+    r = client.post("/api/ask", data={"session_id": "s6", "text": "hello"})
+    assert r.status_code == status and needle in r.json()["error"]["message"]
+
+
+def test_refusal_is_reported(client, monkeypatch):
+    use_claude(monkeypatch, FakeClaude(claude_reply(), stop_reason="refusal"))
+    r = client.post("/api/ask", data={"session_id": "s7", "text": "hello"})
+    assert r.status_code == 422
+
+
+def test_bad_image_rejected(client, monkeypatch):
+    use_claude(monkeypatch, FakeClaude(claude_reply()))
+    r = client.post("/api/ask", data={"session_id": "s8", "text": "hi", "image": base64.b64encode(b"PNG...").decode()})
+    assert r.status_code == 415 and "JPEG" in r.json()["error"]["message"]
+    r = client.post("/api/ask", data={"session_id": "s8", "text": "hi", "image": "not base64!!"})
+    assert r.status_code == 400
+
+
+def test_audio_goes_through_stt_and_tts(client, monkeypatch):
+    monkeypatch.setattr(settings, "sarvam_api_key", "sk")
+    use_claude(monkeypatch, FakeClaude(claude_reply()))
+
+    async def fake_stt(wav):
+        assert wav == b"RIFFfake"
+        return "idu eshtu rupayi", "kn-IN"
+
+    spoken = {}
+
+    async def fake_tts(text, lang):
+        spoken.update(text=text, lang=lang)
+        return "bXAz"
+
+    monkeypatch.setattr(speech, "transcribe", fake_stt)
+    monkeypatch.setattr(speech, "synthesize", fake_tts)
+    r = client.post("/api/ask", data={"session_id": "s9"}, files={"audio": ("a.wav", b"RIFFfake", "audio/wav")})
+    b = r.json()
+    assert b["transcript"] == "idu eshtu rupayi" and b["heard_language"] == "kn-IN"
+    assert b["audio_mp3_b64"] == "bXAz" and spoken == {"text": "ಐನೂರು ರೂಪಾಯಿ ನೋಟು.", "lang": "kn-IN"}
+    assert {"stt_ms", "vision_ms", "tts_ms", "total_ms"} <= b["timings"].keys()
+
+
+def test_tts_failure_still_returns_answer(client, monkeypatch):
+    monkeypatch.setattr(settings, "sarvam_api_key", "sk")
+    use_claude(monkeypatch, FakeClaude(claude_reply()))
+
+    async def broken_tts(text, lang):
+        raise speech.SpeechError("Netra's voice service failed; the browser voice will read it.")
+
+    monkeypatch.setattr(speech, "synthesize", broken_tts)
+    b = client.post("/api/ask", data={"session_id": "s10", "text": "hi"}).json()
+    assert b["reply"] and b["audio_mp3_b64"] is None and "browser voice" in b["tts_error"]
+
+
+def test_corrupt_memory_file_is_kept_aside(tmp_path):
+    p = tmp_path / "memory.json"
+    p.write_text("{not json")
+    store = MemoryStore(p)
+    assert store.list() == []
+    assert (tmp_path / "memory.corrupt.json").read_text() == "{not json"
+
+
+def test_landing_then_app(client):
+    landing = client.get("/").text
+    assert "Go to app" in landing and 'href="/app"' in landing
+    app_page = client.get("/app").text
+    assert 'id="stage"' in app_page and "/app.js" in app_page
+    assert client.get("/app.js").status_code == 200 and client.get("/styles.css").status_code == 200
+
+
+@pytest.mark.parametrize("said,mode,expected", [
+    ("Netra, guide me", "tap", "guide_on"),
+    ("Netra guide mode", "hands", "guide_on"),
+    ("नेत्रा, रास्ता बताओ", "tap", "guide_on"),
+    ("ನೇತ್ರ, ದಾರಿ ತೋರಿಸು", "tap", "guide_on"),
+    ("stop", "guide", "guide_off"),
+    ("नेत्रा बंद करो", "guide", "guide_off"),
+    ("ನಿಲ್ಲಿಸು", "guide", "guide_off"),
+    ("stop", "tap", None),                      # "stop" only means something while guiding
+    ("guide me", "guide", None),                # already guiding
+    ("Netra, what is this?", "tap", None),
+    ("is this bus going to the old bus stand", "guide", None),
+])
+def test_mode_commands(said, mode, expected):
+    assert main.detect_command(said, mode) == expected
+
+
+def test_guide_command_skips_vision_and_wake_word(client, monkeypatch):
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply()))
+    b = client.post("/api/ask", data={"session_id": "c1", "text": "stop", "mode": "guide", "require_wake": "true"}).json()
+    assert b["command"] == "guide_off" and fake.calls == []   # "stop" works without "Netra" while guiding
+    b = client.post("/api/ask", data={"session_id": "c1", "text": "Netra guide me", "mode": "tap"}).json()
+    assert b["command"] == "guide_on" and fake.calls == []
+
+
+def test_guide_endpoint(client, monkeypatch):
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply(reply="Go straight, footpath bends left.", intent="surroundings")))
+    data = {"session_id": "gd", "image": JPEG, "language": "hi-IN", "camera_facing": "environment", "objects": "car right approaching"}
+    b = client.post("/api/guide", data=data).json()
+    assert b["reply"] == "Go straight, footpath bends left."
+    text = fake.calls[0]["messages"][-1]["content"][-1]["text"]
+    assert "[GUIDE]" in text and "Hindi" in text and "car right approaching" in text
+    client.post("/api/guide", data=data)
+    assert len(main.guide_sessions["gd"]) == 2 and len(main.sessions["gd"]) == 0   # own history
+    r = client.post("/api/guide", data={**data, "image": ""})
+    assert r.status_code == 422 or r.status_code == 400
