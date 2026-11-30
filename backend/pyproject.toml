@@ -1,0 +1,25 @@
+[project]
+name = "netra-backend"
+version = "0.1.0"
+description = "Netra: a wearable-style voice companion that sees for blind users and answers in their own language"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic-settings>=2.4",
+    "python-multipart>=0.0.9",
+    "httpx>=0.27",
+    "anthropic>=0.70",
+    "openai>=3.60.0",
+    "google-genai>=3.6.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
