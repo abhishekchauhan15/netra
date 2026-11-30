@@ -12,6 +12,22 @@ Today this is a web app; the phone stands in for the wearable (camera at chest h
 
 Team **The Orchestrators**: Abhishek Singh Chauhan, Muskan.
 
+| | |
+|---|---|
+| **Live demo** | https://netra-livid.vercel.app (public demo build: the AI models aren't connected there, it shows the demo video) |
+| **Demo video** | https://netra-livid.vercel.app/netra-demo.mp4 (2 min) |
+
+## Quick start (Docker, no keys needed)
+
+```bash
+docker compose up --build
+# open http://localhost:8040   (landing page)  ·  http://localhost:8040/app  (the app)
+```
+
+It starts without any `.env` or API keys: the app opens and says **"API keys not set"**, with the demo video.
+To make it answer, copy `backend/.env.example` to `backend/.env`, set `GEMINI_API_KEY` (free at
+aistudio.google.com) and, for server speech, `DEEPGRAM_API_KEY`, then `docker compose up --build` again.
+
 ## What it does
 
 | Moment | Example | What Netra does |
