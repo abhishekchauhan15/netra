@@ -1,0 +1,8 @@
+{
+  "name": "netra-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Browser test: real Chrome (fake camera/mic), real backend with a scripted Claude stand-in.",
+  "scripts": { "test": "node --test --test-concurrency=1 smoke.test.mjs voice.test.mjs" },
+  "devDependencies": { "puppeteer-core": "^25.19.0" }
+}
