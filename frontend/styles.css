@@ -85,6 +85,8 @@ h2 { font-family: var(--mono); font-size: 0.72rem; font-weight: 500; text-transf
 
 .state-label { position: absolute; left: 0; right: 0; bottom: 5.2rem; text-align: center; font-family: var(--mono); font-weight: 600; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.1em; text-shadow: 0 1px 6px #000; }
 .caption { position: absolute; left: 0; right: 0; bottom: 0; padding: 1rem 1.4rem 1.3rem; font-size: clamp(1.2rem, 2.6vw, 1.8rem); font-weight: 600; line-height: 1.3; background: linear-gradient(transparent, #000d 35%); min-height: 4.5rem; }
+/* a long error covers the label's spot, so hide the label while an error shows */
+.ring[data-state="error"] ~ .state-label { visibility: hidden; }
 
 .controls { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; }
 .seg { display: inline-flex; background: var(--al-2); border-radius: 999px; padding: 3px; gap: 3px; }

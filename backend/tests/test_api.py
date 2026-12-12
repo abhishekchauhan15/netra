@@ -25,6 +25,7 @@ def claude_reply(**over):
         "remember_label": "",
         "remember_description": "",
         "memory_match": "",
+        "action": {"type": "none", "title": "", "text": "", "phone": "", "starts_at": ""},
     }
     data.update(over)
     return data
@@ -158,7 +159,7 @@ def test_audio_goes_through_stt_and_tts(client, monkeypatch):
     monkeypatch.setattr(settings, "sarvam_api_key", "sk")
     use_claude(monkeypatch, FakeClaude(claude_reply()))
 
-    async def fake_stt(wav):
+    async def fake_stt(wav, names=None):
         assert wav == b"RIFFfake"
         return "idu eshtu rupayi", "kn-IN"
 
@@ -213,6 +214,14 @@ def test_landing_then_app(client):
     ("stop", "guide", "guide_off"),
     ("नेत्रा बंद करो", "guide", "guide_off"),
     ("ನಿಲ್ಲಿಸು", "guide", "guide_off"),
+    ("Where is the bus stop?", "guide", None),   # a place on the road, not "stop"
+    ("What does the stop sign say?", "guide", None),
+    ("Start guiding.", "paused", "guide_on"),
+    ("Netra, start", "paused", "guide_on"),
+    ("शुरू करो", "paused", "guide_on"),
+    ("ಶುರು ಮಾಡು", "paused", "guide_on"),
+    ("When does the film start?", "paused", None),  # chatter must not resume guidance
+    ("stop", "paused", None),
     ("stop", "tap", None),                      # "stop" only means something while guiding
     ("guide me", "guide", None),                # already guiding
     ("Netra, what is this?", "tap", None),
@@ -241,3 +250,57 @@ def test_guide_endpoint(client, monkeypatch):
     assert len(main.guide_sessions["gd"]) == 2 and len(main.sessions["gd"]) == 0   # own history
     r = client.post("/api/guide", data={**data, "image": ""})
     assert r.status_code == 422 or r.status_code == 400
+
+
+def test_access_code_guards_api_but_not_pages(client, monkeypatch):
+    monkeypatch.setattr(settings, "netra_access_code", "4711")
+    use_claude(monkeypatch, FakeClaude(claude_reply()))
+    h = client.get("/api/health")
+    assert h.status_code == 200 and h.json()["locked"] is True       # health stays open so the app can load
+    assert client.get("/").status_code == 200 and client.get("/app").status_code == 200
+    r = client.post("/api/ask", data={"session_id": "lk", "text": "hi"})
+    assert r.status_code == 401 and "access code" in r.json()["error"]["message"]
+    r = client.post("/api/ask", data={"session_id": "lk", "text": "hi"}, headers={"X-Netra-Code": "wrong"})
+    assert r.status_code == 401
+    assert client.get("/api/memory").status_code == 401
+    r = client.post("/api/ask", data={"session_id": "lk", "text": "hi"}, headers={"X-Netra-Code": "4711"})
+    assert r.status_code == 200 and r.json()["reply"]
+
+
+def test_no_access_code_means_open(client):
+    assert client.get("/api/health").json()["locked"] is False
+    assert client.get("/api/memory").status_code == 200
+
+
+@pytest.mark.parametrize("said,mode,expected", [
+    ("Netra, what's on my left?", "guide", "left"),
+    ("what is on my right side", "guide", "right"),
+    ("anything in front of me?", "guide", "ahead"),
+    ("aage kya hai?", "guide", "ahead"),
+    ("मेरे बाएँ क्या है?", "guide", "left"),
+    ("ನನ್ನ ಬಲಕ್ಕೆ ಏನಿದೆ?", "guide", "right"),
+    ("is the path clear?", "guide", "clear"),
+    ("can I walk?", "guide", "clear"),
+    ("रास्ता साफ है?", "guide", "clear"),
+    ("what's on my left?", "tap", None),        # no live picture outside guide mode -> normal question
+    ("turn left at the shop", "guide", None),  # no question word -> not a scene question
+    ("stop", "guide", None),
+])
+def test_scene_questions(said, mode, expected):
+    assert main.detect_scene_question(said, mode) == expected
+
+
+def test_scene_question_returns_command_and_skip_flag_asks_vision(client, monkeypatch):
+    fake = use_claude(monkeypatch, FakeClaude(claude_reply(reply="A medical shop.", intent="surroundings")))
+    b = client.post("/api/ask", data={"session_id": "sq", "text": "what's on my left?", "mode": "guide"}).json()
+    assert b == {**b, "command": "scene_query", "direction": "left"} and fake.calls == []
+    b = client.post("/api/ask", data={"session_id": "sq", "text": "what's on my left?", "mode": "guide", "skip_commands": "true"}).json()
+    assert b["reply"] == "A medical shop." and len(fake.calls) == 1
+
+
+def test_client_log_accepts_small_entries_and_refuses_large_ones(client, caplog):
+    caplog.set_level("INFO")
+    assert client.post("/api/client-log", json={"event": "camera mute"}).json() == {"logged": True}
+    assert "camera mute" in caplog.text
+    r = client.post("/api/client-log", content="x" * 5000)
+    assert r.status_code == 413 and "too large" in r.json()["error"]["message"]

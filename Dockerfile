@@ -9,4 +9,5 @@ COPY backend/app ./app
 COPY frontend /app/frontend
 EXPOSE 8040
 # Starts without any .env or API keys: the app then shows "API keys not set" plus the demo video.
-CMD ["uv", "run", "--no-sync", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8040"]
+# Hosts like Railway set PORT; docker compose / local default is 8040.
+CMD ["sh", "-c", "uv run --no-sync uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8040}"]

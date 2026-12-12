@@ -5,12 +5,17 @@ NETRA_SPEECH_PROVIDER picks the pair:
 - "deepgram_elevenlabs": Deepgram nova-3 multilingual STT + ElevenLabs TTS.
 - "browser": the page does both with the browser's own speech.
 STT and TTS are enabled separately: a missing TTS key/voice only means the browser voice reads the answer.
+NETRA_TTS_PROVIDER overrides the voice alone (sarvam / elevenlabs / mac / browser), e.g. Deepgram STT + Sarvam TTS.
 """
 
+import asyncio
 import base64
 import json
 import logging
+import shutil
+import tempfile
 from collections import Counter
+from pathlib import Path
 
 import httpx
 
@@ -23,12 +28,31 @@ ELEVENLABS = "https://api.elevenlabs.io/v1/text-to-speech"
 SARVAM_TTS_LANGS = {"bn-IN", "en-IN", "gu-IN", "hi-IN", "kn-IN", "ml-IN", "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"}
 # ElevenLabs v3/v4 models list these Indian languages (ISO 639-1).
 ELEVENLABS_LANGS = {"kn", "hi", "en", "ta", "te", "ml", "mr", "bn", "gu", "pa"}
+# macOS `say` voices (see `say -v '?'`)
+MAC_VOICES = {"en": "Rishi", "hi": "Lekha", "kn": "Soumya", "ta": "Vani", "te": "Geeta"}
+MAC_WORDS_PER_MINUTE = "190"
 
 # Bias STT towards words Ravi actually says to Netra.
 KEYTERMS = ["Netra", "ನೇತ್ರ", "नेत्रा", "rupayi", "ರೂಪಾಯಿ", "रुपये", "expiry", "BP", "bus stand", "bill"]
 # Deepgram: Latin script only. Measured 2026-11-30 on nova-3 multi: Devanagari/Kannada keyterms made it write
 # "नेत्रा" inside English speech and tag the English sentence as Hindi; Latin-only keeps en/hi/kn tags correct.
 DEEPGRAM_KEYTERMS = ["Netra", "rupayi", "expiry", "BP", "bus stand", "bill"]
+
+
+# Deepgram refuses the whole recording when the keyterms pass 500 tokens (measured 2026-12-11 with Hubballi's area names:
+# 606 characters were accepted, 771 refused). Stay well under, and see the retry in _deepgram_stt.
+MAX_NAME_CHARS = 450
+
+
+def fit_names(names: list[str]) -> list[str]:
+    """As many names as fit, in order. Latin script only, see DEEPGRAM_KEYTERMS."""
+    out, used = [], 0
+    for n in dict.fromkeys(n for n in names if n.isascii()):
+        used += len(n)
+        if used > MAX_NAME_CHARS:
+            break
+        out.append(n)
+    return out
 
 
 class SpeechError(Exception):
@@ -48,12 +72,33 @@ def stt_provider() -> str:
 
 
 def tts_provider() -> str:
+    override = settings.netra_tts_provider
+    if override:
+        return _tts_override(override)
     p = settings.netra_speech_provider
     if p == "sarvam" and settings.sarvam_api_key:
         return "sarvam"
     if p == "deepgram_elevenlabs" and settings.elevenlabs_api_key and settings.elevenlabs_voice_id:
         return "elevenlabs"
+    if settings.netra_mac_voice and shutil.which("say"):
+        return "mac"
     return "browser"
+
+
+def _tts_override(p: str) -> str:
+    """NETRA_TTS_PROVIDER, when its key is set. A missing key falls to the Mac voice or the browser, and says so in the log."""
+    ready = {
+        "sarvam": bool(settings.sarvam_api_key),
+        "elevenlabs": bool(settings.elevenlabs_api_key and settings.elevenlabs_voice_id),
+        "mac": bool(shutil.which("say")),
+        "browser": True,
+    }
+    if ready[p]:
+        return p
+    fallback = "mac" if settings.netra_mac_voice and ready["mac"] else "browser"
+    log.warning("NETRA_TTS_PROVIDER=%s but its key/voice isn't set in backend/.env; speaking with the %s voice instead.",
+                p, fallback)
+    return fallback
 
 
 def stt_enabled() -> bool:
@@ -77,10 +122,10 @@ def to_bcp47(code: str) -> str:
 
 
 # ---------------------------------------------------------------- STT
-async def transcribe(wav: bytes) -> tuple[str, str]:
-    """Return (transcript, language_code like 'kn-IN')."""
+async def transcribe(wav: bytes, names: list[str] | None = None) -> tuple[str, str]:
+    """Return (transcript, language_code like 'kn-IN'). names: people and places they are likely to say."""
     if stt_provider() == "deepgram":
-        return await _deepgram_stt(wav)
+        return await _deepgram_stt(wav, names or [])
     return await _sarvam_stt(wav)
 
 
@@ -118,9 +163,9 @@ def parse_deepgram(body: dict) -> tuple[str, str]:
     return transcript, to_bcp47(lang)
 
 
-async def _deepgram_stt(wav: bytes) -> tuple[str, str]:
+async def _deepgram_stt(wav: bytes, names: list[str]) -> tuple[str, str]:
     params = [("model", settings.deepgram_model), ("language", "multi"), ("smart_format", "true"),
-              ("punctuate", "true")] + [("keyterm", k) for k in DEEPGRAM_KEYTERMS]
+              ("punctuate", "true")] + [("keyterm", k) for k in DEEPGRAM_KEYTERMS + fit_names(names)]
     try:
         async with httpx.AsyncClient(timeout=20) as c:
             r = await c.post(
@@ -130,6 +175,9 @@ async def _deepgram_stt(wav: bytes) -> tuple[str, str]:
     except httpx.HTTPError as e:
         log.warning("Deepgram unreachable", exc_info=e)
         raise SpeechError("Netra couldn't hear you: the speech service is unreachable. Try again.", 503) from e
+    if r.status_code == 400 and names and "eyterm" in r.text:
+        log.error("Deepgram refused %d names, retrying without them: %s", len(names), r.text[:200])
+        return await _deepgram_stt(wav, [])   # hearing without the names beats not hearing at all
     if r.status_code != 200:
         log.error("Deepgram HTTP %s: %s", r.status_code, r.text[:500])
         if r.status_code in (401, 403):
@@ -142,13 +190,39 @@ async def _deepgram_stt(wav: bytes) -> tuple[str, str]:
 
 # ---------------------------------------------------------------- TTS
 async def synthesize(text: str, language: str) -> str | None:
-    """Return base64 mp3, or None when there is no server voice for this language (the browser speaks it)."""
+    """Return base64 audio (mp3, or m4a from the Mac voice), or None when there is no server voice for this language (the browser speaks it)."""
     p = tts_provider()
     if p == "elevenlabs":
         return await _elevenlabs_tts(text, language)
     if p == "sarvam":
         return await _sarvam_tts(text, language)
+    if p == "mac":
+        return await _mac_tts(text, language)
     return None
+
+
+async def _mac_tts(text: str, language: str) -> str | None:
+    voice = MAC_VOICES.get((language or "").split("-")[0].lower())
+    if not voice:
+        return None
+    with tempfile.TemporaryDirectory(prefix="netra-say-") as tmp:
+        out = Path(tmp) / "speech.m4a"
+        # Text goes through stdin, so nothing in it can be read as a command-line option. "[[" starts a `say` command.
+        proc = await asyncio.create_subprocess_exec(
+            "say", "-v", voice, "-r", MAC_WORDS_PER_MINUTE, "-o", str(out), "--data-format=aac", "-f", "-",
+            stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(text[:2500].replace("[[", " ").encode()), timeout=15)
+        except TimeoutError as e:
+            proc.kill()
+            await proc.wait()
+            log.error("Mac voice %s timed out on %d characters", voice, len(text))
+            raise SpeechError("The Mac's voice took too long; the browser voice will read it.", 504) from e
+        if proc.returncode != 0 or not out.exists():
+            log.error("Mac voice %s failed (exit %s): %s", voice, proc.returncode, stderr.decode(errors="replace")[:500])
+            raise SpeechError(f"The Mac's {voice} voice failed; the browser voice will read it. "
+                              "Check it's installed in System Settings > Accessibility > Spoken Content.", 502)
+        return base64.b64encode(out.read_bytes()).decode()
 
 
 async def _sarvam_tts(text: str, language: str) -> str | None:

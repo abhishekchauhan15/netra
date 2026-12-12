@@ -1,7 +1,11 @@
 backend/.env
+backend/.hf_token
 backend/data/
 backend/.venv/
 **/__pycache__/
 .pytest_cache/
 e2e/node_modules/
 .DS_Store
+
+# notes for Claude Code sessions, local only
+/.claude/

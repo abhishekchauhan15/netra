@@ -4,6 +4,7 @@ Interchangeable providers (NETRA_VISION_PROVIDER): Claude, OpenAI or Gemini. All
 memory and frame, and must return the same JSON answer (prompts.ANSWER_SCHEMA).
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -12,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import anthropic
 import httpx
+import httpx2
 import openai
 from google import genai
 from google.genai import errors as genai_errors
@@ -20,6 +22,11 @@ from google.oauth2 import service_account
 
 from .config import settings
 from .prompts import ANSWER_SCHEMA, SYSTEM_PROMPT, memory_block
+
+# google-genai sends through its own copy of httpx (httpx2), whose errors are not httpx's: a Gemini timeout went uncaught
+# and crashed the question with a 500 (2026-12-12). Catch both everywhere Gemini is called.
+GEMINI_TIMEOUT = (httpx.TimeoutException, httpx2.TimeoutException)
+GEMINI_NETWORK = (httpx.HTTPError, httpx2.HTTPError)
 
 log = logging.getLogger("netra.vision")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -52,6 +59,7 @@ class Answer:
     remember_label: str = ""
     remember_description: str = ""
     memory_match: str = ""
+    action: dict = field(default_factory=dict)
     model: str = ""
 
 
@@ -77,7 +85,7 @@ def provider_ready() -> bool:
 def _context(question: str, language_hint: str) -> str:
     now = datetime.now(IST)
     return (
-        f"Today is {now:%d %B %Y}, {now:%H:%M} IST. "
+        f"Today is {now:%A %d %B %Y}, {now:%H:%M} IST. "
         f"Speech-to-text heard language: {language_hint or 'unknown'}.\n"
         f'User said: "{question}"'
     )
@@ -285,7 +293,7 @@ def get_gemini() -> genai.Client:
     global _gemini
     if _gemini is not None:
         return _gemini
-    http = genai_types.HttpOptions(timeout=30_000)  # ms
+    http = genai_types.HttpOptions(timeout=12_000)  # ms; they're waiting in silence, and normal answers take 1-7 s
     if settings.gemini_api_key:
         _gemini = genai.Client(api_key=settings.gemini_api_key, http_options=http)
     elif settings.gemini_vertex_project:
@@ -306,7 +314,8 @@ def get_gemini() -> genai.Client:
 
 
 def build_gemini_contents(
-    question: str, language_hint: str, image_jpeg_b64: str | None, history: list[Turn], camera: str = "environment"
+    question: str, language_hint: str, image_jpeg_b64: str | None, history: list[Turn], camera: str = "environment",
+    wav: bytes | None = None, around: dict | None = None,
 ) -> list[genai_types.Content]:
     contents: list[genai_types.Content] = []
     for t in history:
@@ -316,25 +325,55 @@ def build_gemini_contents(
     if image_jpeg_b64:
         parts.append(genai_types.Part.from_bytes(data=base64.b64decode(image_jpeg_b64), mime_type="image/jpeg"))
     parts.append(genai_types.Part(text=_frame_note(bool(image_jpeg_b64), camera) + _context(question, language_hint)))
+    if around and around.get("city"):
+        parts.append(genai_types.Part(text=f"(They are in {around['city']}. Places there: {', '.join(around['names'][:150])}. If they name a "
+                                           "place that really sounds like one of these, use this spelling. If none does, give the name as you hear it; never "
+                                           "swap it for a different place just because it is on this list.)"))
+    if wav:
+        parts.append(genai_types.Part.from_bytes(data=wav, mime_type="audio/wav"))
+        parts.append(genai_types.Part(text="(That is the recording of what they said. The transcript is automatic and often gets Indian names of "
+                                           "people and places wrong. Where they differ, trust what you hear.)"))
     contents.append(genai_types.Content(role="user", parts=parts))
     return contents
 
 
-async def _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera="environment") -> Answer:
+async def _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera="environment", wav=None, around=None) -> Answer:
     client = get_gemini()
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT + "\n\n" + memory_block(memory_items),
         response_mime_type="application/json",
         response_json_schema=ANSWER_SCHEMA,
-        max_output_tokens=1500,
+        max_output_tokens=4000,   # a whole page read aloud (intent "read")
         thinking_config=genai_types.ThinkingConfig(thinking_level=settings.gemini_thinking.upper()),
     )
+    contents = build_gemini_contents(question, language_hint, image_jpeg_b64, history, camera, wav, around)
+    # Overloaded (5xx): retry the same model once after a short pause, then the fallback model.
+    # Out of quota (429): straight to the fallback, which has its own free quota (15 requests a minute per model).
+    attempts = [settings.gemini_model, settings.gemini_model, settings.gemini_fallback_model]
+    out_of_quota = set()
     try:
-        resp = await client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=build_gemini_contents(question, language_hint, image_jpeg_b64, history, camera),
-            config=config,
-        )
+        for i, model in enumerate(attempts):
+            if model in out_of_quota:
+                continue
+            try:
+                resp = await client.aio.models.generate_content(model=model, contents=contents, config=config)
+                break
+            except GEMINI_TIMEOUT:
+                # Slow today: one go on the other model, not a second wait on this one.
+                if model == attempts[-1] or not attempts[-1]:
+                    raise
+                log.warning("Gemini %s took too long, trying %s", model, attempts[-1])
+                out_of_quota.add(model)
+            except genai_errors.ServerError as e:
+                if i == len(attempts) - 1 or not model:
+                    raise
+                log.warning("Gemini %s busy (HTTP %s), retrying with %s", model, e.code, attempts[i + 1])
+                await asyncio.sleep(0.6)
+            except genai_errors.ClientError as e:
+                if e.code != 429 or attempts[-1] in ("", model):
+                    raise
+                log.warning("Gemini %s is out of quota for now, trying %s", model, attempts[-1])
+                out_of_quota.add(model)
     except genai_errors.ClientError as e:
         log.error("Gemini rejected the request: HTTP %s %s %s", e.code, e.status, e.message, exc_info=e)
         if e.code in (401, 403):
@@ -347,10 +386,10 @@ async def _answer_gemini(question, language_hint, image_jpeg_b64, history, memor
     except genai_errors.ServerError as e:
         log.error("Gemini server error HTTP %s", e.code, exc_info=e)
         raise VisionError("Netra's vision service had a problem. Please ask again in a moment.", 502) from e
-    except httpx.TimeoutException as e:
+    except GEMINI_TIMEOUT as e:
         log.warning("Gemini timed out", exc_info=e)
         raise VisionError("Netra took too long to look. Please ask again.", 504) from e
-    except httpx.HTTPError as e:
+    except GEMINI_NETWORK as e:
         log.warning("Could not reach Gemini", exc_info=e)
         raise VisionError("Netra can't reach the internet right now. Check the connection and ask again.", 503) from e
 
@@ -376,11 +415,15 @@ async def answer(
     history: list[Turn],
     memory_items: list[dict],
     camera: str = "environment",
+    wav: bytes | None = None,
+    around: dict | None = None,
 ) -> Answer:
-    """camera: "environment" (faces outward: the device, a phone's back camera), "user" (webcam facing the
+    """wav: their recording, so a misheard name can still be understood (only Gemini can listen).
+    around: {city, names} of places near them, for the same reason.
+    camera: "environment" (faces outward: the device, a phone's back camera), "user" (webcam facing the
     user, so left/right are swapped for directions) or "photo" (an uploaded picture)."""
     if settings.netra_vision_provider == "openai":
         return await _answer_openai(question, language_hint, image_jpeg_b64, history, memory_items, camera)
     if settings.netra_vision_provider == "gemini":
-        return await _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera)
+        return await _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera, wav, around)
     return await _answer_claude(question, language_hint, image_jpeg_b64, history, memory_items, camera)

@@ -1,7 +1,9 @@
 """OpenAI vision + Deepgram/ElevenLabs speech, with fake HTTP (no real calls)."""
 
+import asyncio
 import base64
 import json
+import shutil
 from types import SimpleNamespace
 
 import httpx
@@ -19,6 +21,7 @@ ANSWER = {
     "reply": "ये Telma 40 है, मार्च 2027 तक ठीक है।", "reply_language": "hi-IN", "status": "answered",
     "intent": "medicine", "scene": "Telma 40 strip", "details": [{"label": "Expiry", "value": "03-2027"}],
     "remember_label": "", "remember_description": "", "memory_match": "",
+        "action": {"type": "none", "title": "", "text": "", "phone": "", "starts_at": ""},
 }
 
 
@@ -243,3 +246,98 @@ def test_gemini_missing_key_is_actionable(gclient, monkeypatch):
     monkeypatch.setattr(vision, "_gemini", None)
     r = gclient.post("/api/ask", data={"session_id": "g5", "text": "hi"})
     assert r.status_code == 503 and "aistudio.google.com" in r.json()["error"]["message"]
+
+
+def test_gemini_busy_retries_then_falls_back(gclient, monkeypatch):
+    class Busy(FakeGemini):
+        async def _gen(self, **kw):
+            if len(self.calls) < 2:
+                self.calls.append(kw)
+                raise genai_errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "high demand"}})
+            return await super()._gen(**kw)   # records the call itself
+    fake = Busy(text=json.dumps(ANSWER))
+    monkeypatch.setattr(vision, "get_gemini", lambda: fake)
+    monkeypatch.setattr(vision.asyncio, "sleep", lambda s: asyncio_noop())
+    r = gclient.post("/api/ask", data={"session_id": "busy", "text": "hi"})
+    assert r.status_code == 200, r.text
+    assert [c["model"] for c in fake.calls] == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", settings.gemini_fallback_model]
+
+
+async def asyncio_noop():
+    return None
+
+
+@pytest.mark.skipif(not shutil.which("say"), reason="needs macOS")
+@pytest.mark.parametrize("lang,text", [("en-IN", "-v Stop. Person ahead, 1 metre."), ("hi-IN", "रुकिए।"), ("kn-IN", "ನಿಲ್ಲಿ.")])
+def test_mac_voice_returns_m4a(monkeypatch, lang, text):
+    monkeypatch.setattr(settings, "netra_speech_provider", "browser")
+    monkeypatch.setattr(settings, "netra_mac_voice", True)
+    assert speech.tts_provider() == "mac"
+    audio = base64.b64decode(asyncio.run(speech.synthesize(text, lang)))
+    assert audio[4:8] == b"ftyp" and len(audio) > 2000
+    assert asyncio.run(speech.synthesize("x", "mr-IN")) is None   # no Marathi voice: the browser reads it
+
+
+def test_gemini_out_of_quota_goes_straight_to_the_fallback(client, monkeypatch):
+    monkeypatch.setattr(settings, "netra_vision_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "k")
+    used = []
+
+    async def generate(model, **kw):
+        used.append(model)
+        if model == settings.gemini_model:
+            raise genai_errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota"}})
+        return SimpleNamespace(text=json.dumps(ANSWER), prompt_feedback=None, model_version=model, response_id="r",
+                               candidates=[SimpleNamespace(finish_reason="STOP")])
+    fake = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(vision, "get_gemini", lambda: fake)
+    assert client.post("/api/ask", data={"session_id": "q", "text": "what is this?"}).status_code == 200
+    assert used == [settings.gemini_model, settings.gemini_fallback_model]
+    monkeypatch.setattr(settings, "gemini_fallback_model", settings.gemini_model)   # no second model to try
+    assert client.post("/api/ask", data={"session_id": "q", "text": "what is this?"}).status_code == 429
+
+
+def test_too_many_names_never_stop_it_from_hearing(monkeypatch):
+    asked, real = [], httpx.AsyncClient
+    heard = {"results": {"channels": [{"alternatives": [{"transcript": "take me home", "words": [{"language": "en"}]}]}]}}
+
+    def deepgram(req):
+        asked.append(req.url.params.get_list("keyterm"))
+        return httpx.Response(400, json={"err_msg": "Bad Request: Keyterm limit exceeded."}) if len(asked) == 1 else httpx.Response(200, json=heard)
+    monkeypatch.setattr(speech.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(deepgram)))
+    assert asyncio.run(speech._deepgram_stt(b"RIFF", ["Vidyanagar", "ವಿದ್ಯಾನಗರ"] + [f"Very Long Area Name {i}" for i in range(99)])) == ("take me home", "en-IN")
+    assert "Vidyanagar" in asked[0] and "ವಿದ್ಯಾನಗರ" not in asked[0] and sum(map(len, asked[0])) < 550
+    assert asked[1] == speech.DEEPGRAM_KEYTERMS
+
+
+def test_a_slow_gemini_tries_the_other_model_then_says_so_instead_of_crashing(monkeypatch):
+    """2026-12-12: the SDK's httpx2.ReadTimeout went uncaught and the question ended in a 500."""
+    import httpx2
+    tried = []
+
+    async def slow(model, contents, config):
+        tried.append(model)
+        raise httpx2.ReadTimeout("timed out")
+    fake = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=slow)))
+    monkeypatch.setattr(vision, "get_gemini", lambda: fake)
+    monkeypatch.setattr(settings, "netra_vision_provider", "gemini")
+    with pytest.raises(vision.VisionError, match="took too long") as e:
+        asyncio.run(vision.answer("hi", "en-IN", None, [], []))
+    assert e.value.status == 504 and tried == [settings.gemini_model, settings.gemini_fallback_model]
+
+
+def test_tts_override_speaks_with_sarvam_while_deepgram_listens(monkeypatch):
+    monkeypatch.setattr(settings, "netra_speech_provider", "deepgram_elevenlabs")
+    monkeypatch.setattr(settings, "deepgram_api_key", "dg")
+    monkeypatch.setattr(settings, "elevenlabs_voice_id", "")
+    monkeypatch.setattr(settings, "netra_tts_provider", "sarvam")
+    monkeypatch.setattr(settings, "sarvam_api_key", "sk")
+    assert (speech.stt_provider(), speech.tts_provider()) == ("deepgram", "sarvam")
+
+
+def test_tts_override_without_its_key_falls_back_and_logs(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "netra_tts_provider", "sarvam")
+    monkeypatch.setattr(settings, "sarvam_api_key", "")
+    monkeypatch.setattr(settings, "netra_mac_voice", False)
+    assert speech.tts_provider() == "browser"
+    assert "NETRA_TTS_PROVIDER=sarvam" in caplog.text
