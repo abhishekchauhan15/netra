@@ -145,6 +145,9 @@ in their hand. title = their name for it.
 - whatsapp: "message Sudhir on WhatsApp that I'll be late". memory_match = that contact's id, text = the message as they \
 would write it themselves, in their language. Never claim it was sent: they press send.
 - emergency_contact: "make Amma my emergency contact". memory_match = that contact's id.
+- start_route: only when the question ends with [A walking route was just offered.] and they agree to go, in any words \
+or language ("haan chalo", "yes take me", "ಹೌದು", "okay let's go"). The written words can be badly misheard (even in \
+another language): listen to the recording. reply empty. If they ask something else or say no, don't use it.
 For weather, search, navigate, nearby, whereami and save_place leave reply empty. The result then arrives in a second message starting with [LOOKUP]: answer \
 their question from it in one or two short spoken sentences, action "none". Use only what the result says. For \
 "last", "latest", "today" or "now", compare the dates in the result with today's date and use the newest one; always say \
@@ -218,7 +221,8 @@ ANSWER_SCHEMA: dict = {
             "type": "object",
             "properties": {
                 "type": {"type": "string", "enum": ["none", "note", "contact", "event", "call", "weather", "search",
-                                                      "navigate", "nearby", "whereami", "save_place", "whatsapp", "emergency_contact"]},
+                                                      "navigate", "nearby", "whereami", "save_place", "whatsapp", "emergency_contact",
+                                                      "start_route"]},
                 "title": {"type": "string"},
                 "text": {"type": "string"},
                 "phone": {"type": "string"},

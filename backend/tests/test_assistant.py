@@ -834,3 +834,26 @@ def test_fillers_vary_and_never_repeat_back_to_back():
             assert set(lines) <= set(assistant.FILLERS[kind][lang]) and len(set(lines)) > 1
             assert all(x != y for x, y in zip(lines, lines[1:]))
     assert assistant.filler("wait", "te") in assistant.FILLERS["wait"]["en"]   # an unknown language gets English
+
+
+
+# ---------------------------------------------------------------- a yes the rules missed, heard by the model
+@pytest.mark.parametrize("offered,expected", [(True, "trip_yes"), (False, None)])
+def test_the_model_can_hear_a_route_yes_the_rules_missed(fresh_main, monkeypatch, offered, expected):
+    asked = []
+
+    async def model(question, *a, **kw):
+        asked.append(question)
+        return Answer(reply="", reply_language="hi-IN", status="answered", intent="assistant", scene="", model="gemini",
+                      action={"type": "start_route", "title": "", "text": "", "phone": "", "starts_at": ""})
+    monkeypatch.setattr(main.vision, "answer", model)
+    body = asyncio.run(main.respond("Y1", "Ha, jangan takut akan betok.", "id-IN", want_audio=False, mode="guide",
+                                    route_offered=offered))
+    assert body.get("command") == expected
+    assert ("[A walking route was just offered.]" in asked[0]) is offered
+    if not offered:
+        assert (body.get("action") or {}).get("type") in (None, "none")
+
+
+def test_ha_and_haa_are_a_yes():
+    assert all(main.YES.fullmatch(t) for t in ("ha", "Haa.", "ha ji", "ha chalo"))

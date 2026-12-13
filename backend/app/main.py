@@ -131,7 +131,7 @@ def detect_command(text: str, mode: str) -> str | None:
 EMERGENCY = re.compile(
     r"\W*(?:(?:netra|नेत्रा|नेत्र|ನೇತ್ರ)\W+)?(?:(?:it'?s an )?emergency|help|help help|help me|call for help|i need help|bachao|"
     r"बचाओ|मदद|मदद करो|मदद चाहिए|इमरजेंसी|ಸಹಾಯ|ಸಹಾಯ ಮಾಡಿ|ಕಾಪಾಡಿ|ಎಮರ್ಜೆನ್ಸಿ)\W*", re.IGNORECASE)
-_YES_WORDS = (r"(?:yes|yeah|yep|yes please|please|ok|okay|sure|go ahead|proceed|let'?s go|start|chalo|haan|haan ji|"
+_YES_WORDS = (r"(?:yes|yeah|yep|yes please|please|ok|okay|sure|go ahead|proceed|let'?s go|start|chalo|haan|haan ji|ha|haa|ha ji|"
               r"take me|guide me|lead me|lead the way|show me the way|start walking|start navigation|go|let'?s do it|"
               r"there|now|ji|"
               r"हाँ|हां|हाँ जी|हां जी|जी|जी हाँ|ठीक है|चलो|चलिए|ले चलो|ले चलिए|रास्ता बताओ|वहाँ|"
@@ -334,10 +334,11 @@ async def respond(session_id: str, question: str, lang: str, *, wav: bytes | Non
                   lon: float | None = None, location_denied: bool = False, route_offered: bool = False, navigating: bool = False,
                   activity: str = "walk", skip_commands: bool = False, require_wake: bool = False, want_audio: bool = True,
                   timings: dict[str, int] | None = None, t0: float | None = None,
-                  progress: assistant.Progress | None = None) -> dict | JSONResponse:
+                  progress: assistant.Progress | None = None, heard_as: str = "") -> dict | JSONResponse:
     """Everything after the transcript: commands answered on the phone, the vision model, actions, the voice.
     Shared by /api/ask (one request per question) and the voice pipeline (/ws/voice, streaming). Raises VisionError / SpeechError.
-    progress (voice only): says short lines ("Okay, let me look this up for you.") while a search runs."""
+    progress (voice only): says short lines ("Okay, let me look this up for you.") while a search runs.
+    heard_as (voice only): the language Deepgram claimed when it isn't one they speak ("te-IN"): the words are suspect."""
     timings = {} if timings is None else timings
     t0 = time.perf_counter() if t0 is None else t0
     here = places.area(area_of.get(session_id))   # local place names, for the model and the map search
@@ -376,11 +377,22 @@ async def respond(session_id: str, question: str, lang: str, *, wav: bytes | Non
         fresh = True
         # "nearest pharmacy" needs no model: straight to the map (saves 2-5 s). "Read this": Firecrawl's OCR, then the model
         # on its text; None when that isn't a reading request or failed (logged), and the model reads the picture itself.
-        note = modes.MODES[modes.name(activity)]["note"] + (f" [Netra is in {mode} mode.]" if mode in ("walk", "guide") else "")
+        note = (modes.MODES[modes.name(activity)]["note"] + (f" [Netra is in {mode} mode.]" if mode in ("walk", "guide") else "")
+                + (" [A walking route was just offered.]" if route_offered else "")
+                + (f" [These words were heard as {heard_as}, a language they don't speak, so they are probably wrong: "
+                   "go by the recording. Reply in English, Hindi or Kannada.]" if heard_as else ""))
         ans = (assistant.quick_trip(question, lang)
                or await ocr.read_aloud(session_id, question, note, lang, frame, history, known, camera, wav, here, timings)
                or await vision.answer(reading.mark(question) + note, lang, frame, history, known, camera, wav, here))
         guardrails.check_answer(ans, question)   # before anything is saved, called, deleted or switched
+        if (ans.action or {}).get("type") == "start_route":
+            # The model heard a yes the rules missed ("Ha, jangan takut…" was a Hindi "haan" Deepgram took for Indonesian,
+            # 2026-12-13): the same command as a plain "yes". Without an offer there is nothing to start.
+            if route_offered:
+                log.info("command session=%s trip_yes (the model heard a yes) transcript=%r", session_id[:8], question[:80])
+                return {"command": "trip_yes", "transcript": question, "heard_language": lang, "timings": timings}
+            log.warning("session=%s: the model asked to start a route but none was offered; ignored", session_id[:8])
+            ans.action = {"type": "none", "title": "", "text": "", "phone": "", "starts_at": ""}
         if ans.intent == "read":
             reading.start(session_id, ans)
     else:
@@ -437,7 +449,8 @@ async def respond(session_id: str, question: str, lang: str, *, wav: bytes | Non
             tts_error = e.message
         timings["tts_ms"] = int((time.perf_counter() - t2) * 1000)
     timings["total_ms"] = int((time.perf_counter() - t0) * 1000)
-    log.info("ask session=%s intent=%s status=%s question=%r reply=%r %s", session_id[:8], ans.intent, ans.status, question[:120], ans.reply[:240], timings)
+    log.info("ask session=%s mode=%s intent=%s status=%s question=%r reply=%r %s", session_id[:8], mode, ans.intent, ans.status,
+             question[:120], ans.reply[:240], timings)
 
     return {
         "transcript": question,

@@ -19,10 +19,13 @@ Wire protocol (shared with frontend/voice.js):
 
 import asyncio
 import hmac
+import io
 import importlib.util
 import json
 import logging
 import time
+import wave
+from collections import deque
 from collections.abc import Awaitable, Callable
 
 from fastapi import WebSocket
@@ -44,12 +47,12 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.service_switcher import ServiceSwitcher
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.serializers.base_serializer import FrameSerializer
-from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
 from pipecat.services.settings import TTSSettings
 from pipecat.transcriptions.language import Language
@@ -58,6 +61,7 @@ from pipecat.turns.user_turn_processor import UserTurnProcessor
 
 from . import assistant, speech
 from .mac_voice import MacSayTTSService
+from .voice_fallback import Listening, LineWatch, StandbySarvamSTT, VoiceFailover, WatchedDeepgramSTT, mac_voice_ready
 from .config import settings
 from .speech import SpeechError
 from .vision import VisionError
@@ -73,6 +77,16 @@ SETTLE_MAX_S = 1.2    # ...but never longer than this: Deepgram's final transcri
 # a slow answer (a busy or cold model): on the phone, ordinary answers took 3.6-4.8 s from the end of speech
 # (19 answers, 2026-12-13), and at 2.5 s every one of them got a filler first. Lookups say the model's own line instead.
 FILLER_AFTER_S = 5.5
+# The languages Netra is for. Deepgram's "multi" is biased to English and Hindi with language hints (DEEPGRAM_LANGUAGE_HINTS:
+# alone, the single word "data" came back as Malay), but it can still hear them as Telugu, Indonesian, … (written in that
+# script): such a turn keeps their last real language and the model is told to trust the recording instead (the backstop).
+SPOKEN_LANGS = ("en", "hi", "kn")
+# Kannada left out for now (the user, 2026-12-13). Deepgram applies hints only with nova-3 + "multi" (deepgram-sdk >= 7.15).
+DEEPGRAM_LANGUAGE_HINTS = ["en", "hi"]
+# A voice failure re-says the lines not yet finished, if they were asked for this recently (older ones are stale).
+SAY_AGAIN_WITHIN_S = 20.0
+TURN_AUDIO_PREROLL_S = 0.5   # the turn's audio for the model starts this long before speech was noticed
+TURN_AUDIO_MAX_S = 30.0
 VAD_STOP_S = 0.2   # pipecat's recommended value with smart-turn, which decides the end of the turn itself (its p99 latencies assume 0.2)
 # Commands that change the phone's mode ("trip_yes": the phone starts the route in walk mode). Not "guide_on": the
 # phone resumes its own last mode, which its next state message reports.
@@ -160,9 +174,11 @@ class Brain(FrameProcessor):
     for a picture when the user starts talking, and sends the answer (JSON) and the reply (to TTS) when the turn ends.
     """
 
-    def __init__(self, session_id: str, respond: Respond, decode_image: DecodeImage, **kwargs):
+    def __init__(self, session_id: str, respond: Respond, decode_image: DecodeImage, listening: Listening | None = None,
+                 **kwargs):
         super().__init__(name="netra-brain", **kwargs)
         self.session_id = session_id
+        self.listening = listening   # its backup listener rescues a turn Deepgram lost (None: no backup)
         self.respond = respond
         self.decode_image = decode_image
         # Until the phone's first "state" message. "guide" is the safe guess: a scene question then goes to the model with the
@@ -178,11 +194,17 @@ class Brain(FrameProcessor):
         self.turn_no = 0          # counts their questions (turns)...
         self.said_in_turn = -1    # ...and the last one something was already said for (a filler or a progress line)
         self.settle: asyncio.Task | None = None
+        self.good_lang = "en-IN"        # the last turn heard in one of SPOKEN_LANGS
+        self.recent_audio = bytearray()  # the last TURN_AUDIO_PREROLL_S, always
+        self.turn_audio: bytearray | None = None   # this turn's audio, from its start until it is answered
+        self.unfinished: deque[tuple[str, str, float]] = deque()   # lines sent to the voice and not yet fully made
 
     # ---- frames
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        if isinstance(frame, UserStartedSpeakingFrame):
+        if isinstance(frame, InputAudioRawFrame):
+            self._keep_audio(frame.audio)
+        elif isinstance(frame, UserStartedSpeakingFrame):
             await self._turn_started()
         elif isinstance(frame, InterimTranscriptionFrame):
             if frame.text.strip():
@@ -193,6 +215,8 @@ class Brain(FrameProcessor):
             await self._turn_stopped()
         elif isinstance(frame, InputTransportMessageFrame):
             await self.on_message(frame.message)
+        elif isinstance(frame, InterruptionFrame):
+            self.unfinished.clear()   # they cut it off: those lines are not to be said again
         await self.push_frame(frame, direction)
 
     async def _turn_started(self):
@@ -205,10 +229,32 @@ class Brain(FrameProcessor):
         self.settle = None
         if not carried_on:
             self.words = []
+            self.turn_audio = bytearray(self.recent_audio)
         self.turn_no += 1
         self.snap = asyncio.get_running_loop().create_future()
         await self.send({"type": "snap"}, urgent=True)
         await self.send({"type": "turn", "state": "started"})
+
+    def _keep_audio(self, pcm: bytes):
+        """The model listens to the turn too (misheard words, a "yes" in the wrong script): keep it, with a little before."""
+        preroll = int(TURN_AUDIO_PREROLL_S * IN_RATE) * 2
+        self.recent_audio.extend(pcm)
+        del self.recent_audio[:-preroll]
+        if self.turn_audio is not None and len(self.turn_audio) < int(TURN_AUDIO_MAX_S * IN_RATE) * 2:
+            self.turn_audio.extend(pcm)
+
+    def _turn_wav(self) -> bytes | None:
+        """This turn's audio as a 16 kHz mono WAV (None when there's under 0.3 s of it), and stop keeping it."""
+        pcm, self.turn_audio = self.turn_audio, None
+        if not pcm or len(pcm) < int(0.3 * IN_RATE) * 2:
+            return None
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(IN_RATE)
+            w.writeframes(bytes(pcm))
+        return out.getvalue()
 
     def _heard(self, frame: TranscriptionFrame):
         if frame.text.strip():
@@ -233,13 +279,22 @@ class Brain(FrameProcessor):
                 break
             await asyncio.sleep(min(SETTLE_S - since, deadline - time.perf_counter(), 0.1))
         question, self.words = " ".join(self.words), []
+        wav = self._turn_wav()
+        if not question and wav and self.listening is not None and (why := self.listening.trouble()):
+            question, self.lang = await self.listening.rescue(wav, why)
         if not question:
             log.info("voice session=%s: the turn ended with no words heard", self.session_id[:8])
             return
-        log.info("voice session=%s heard %r (%s, mode %s, route offered %s)", self.session_id[:8], question[:120], self.lang,
-                 self.ctx.get("mode"), bool(self.ctx.get("route_offered")))
+        lang, heard_as = self.lang, ""
+        if (lang or "en").split("-")[0].lower() not in SPOKEN_LANGS:
+            heard_as, lang = lang, self.good_lang   # Telugu / Indonesian / …: misheard; keep their language
+        elif lang:
+            self.good_lang = lang
+        log.info("voice session=%s heard %r (%s, mode %s, route offered %s)", self.session_id[:8], question[:120],
+                 f"{heard_as} -> {lang}" if heard_as else lang, self.ctx.get("mode"), bool(self.ctx.get("route_offered")))
         # Its own task: this settle task can be cancelled by a new turn, the answer from here on must not be.
-        self.create_task(self.answer(question, self.lang, self.snap, {"turn": True}), name="answer")
+        self.create_task(self.answer(question, lang, self.snap, {"turn": True, "wav": wav, "heard_as": heard_as}),
+                         name="answer")
 
     # ---- messages from the phone
     async def on_message(self, msg: dict):
@@ -261,6 +316,7 @@ class Brain(FrameProcessor):
         elif kind == "tap":
             self.tapped = True
         elif kind == "stop":
+            self.unfinished.clear()
             await self.broadcast_interruption()
         elif kind == "state":
             self._update_context(msg)
@@ -302,6 +358,7 @@ class Brain(FrameProcessor):
                 location_denied=bool(ctx.get("location_denied")), route_offered=bool(ctx.get("route_offered")),
                 navigating=bool(ctx.get("navigating")), activity=ctx.get("activity") or "walk",
                 skip_commands=bool(extra.get("skip_commands")), require_wake=needs_wake(ctx.get("mode") or "guide", tapped),
+                wav=extra.get("wav"), heard_as=extra.get("heard_as") or "",
                 want_audio=False, progress=self.progress)
         except (VisionError, SpeechError) as e:
             log.warning("voice session=%s: answering %r failed: %s", self.session_id[:8], question[:80], e.message)
@@ -354,8 +411,24 @@ class Brain(FrameProcessor):
         except ValueError:
             log.warning("voice session=%s: unknown reply language %r; speaking it as en-IN", self.session_id[:8], lang)
             language = Language.EN_IN
+        self.unfinished.append((text, lang, time.perf_counter()))
         await self.push_frame(TTSUpdateSettingsFrame(delta=TTSSettings(language=language)))   # Sarvam's or the Mac's voice
         await self.push_frame(TTSSpeakFrame(text))
+
+    def line_done(self):
+        """The voice finished a line (LineWatch): lines are made in the order they were sent."""
+        if self.unfinished:
+            self.unfinished.popleft()
+
+    async def say_again(self, why: str):
+        """The voice failed over (VoiceFailover): the new one says the lines the old one hadn't finished."""
+        now = time.perf_counter()
+        lines = [(text, lang) for text, lang, at in self.unfinished if now - at <= SAY_AGAIN_WITHIN_S]
+        self.unfinished.clear()
+        log.warning("voice session=%s: %s; saying %d unfinished line(s) again: %s", self.session_id[:8], why, len(lines),
+                    [text[:60] for text, _ in lines])
+        for text, lang in lines:
+            await self.say(text, lang)
 
     async def send(self, message: dict, urgent: bool = False):
         frame = OutputTransportMessageUrgentFrame(message=message) if urgent else OutputTransportMessageFrame(message=message)
@@ -372,24 +445,46 @@ def make_tts() -> tuple[MacSayTTSService | SarvamTTSService, str]:
         pace=settings.sarvam_tts_pace)), f"sarvam {settings.sarvam_tts_model}/{settings.sarvam_tts_speaker}"
 
 
+def make_listening(session_id: str, names: list[str]) -> Listening:
+    """Deepgram (biased to English and Hindi, with the local names), and Sarvam's streaming listener as its backup when
+    there is a Sarvam key."""
+    stt_settings = WatchedDeepgramSTT.Settings(model="nova-3", language="multi", smart_format=True, interim_results=True,
+                                               language_hint=DEEPGRAM_LANGUAGE_HINTS, **({"keyterm": names} if names else {}))
+    deepgram = WatchedDeepgramSTT(api_key=settings.deepgram_api_key, settings=stt_settings)
+    sarvam = None
+    if settings.sarvam_api_key:
+        # saaras:v4 takes at most 50 key terms of 64 characters each
+        sarvam = StandbySarvamSTT(api_key=settings.sarvam_api_key, keyterms=[n[:64] for n in names[:50]] or None,
+                                  settings=StandbySarvamSTT.Settings(model=settings.sarvam_stt_model))
+    return Listening(session_id, deepgram, sarvam)
+
+
 async def run(websocket: WebSocket, session_id: str, respond: Respond, decode_image: DecodeImage, keyterms: list[str]) -> None:
     """Run the pipeline for one accepted websocket until the phone goes away."""
     t0 = time.perf_counter()
     transport = FastAPIWebsocketTransport(websocket, FastAPIWebsocketParams(
         audio_in_enabled=True, audio_out_enabled=True, serializer=PhoneSerializer(), session_timeout=None))
-    brain = Brain(session_id, respond, decode_image)
     names = speech.fit_names(keyterms)
-    stt_settings = DeepgramSTTService.Settings(model="nova-3", language="multi", smart_format=True, interim_results=True,
-                                               **({"keyterm": names} if names else {}))
-    stt = DeepgramSTTService(api_key=settings.deepgram_api_key, settings=stt_settings)
+    listening = make_listening(session_id, names)
+    brain = Brain(session_id, respond, decode_image, listening=listening)
     tts, voice_name = make_tts()
+    voice = tts
+    if isinstance(tts, SarvamTTSService) and mac_voice_ready():
+        voice = ServiceSwitcher(services=[tts, MacSayTTSService(language=Language.EN_IN)], strategy_type=VoiceFailover)
+
+        @voice.strategy.event_handler("on_service_switched")
+        async def on_voice_switched(_strategy, _service):
+            await brain.say_again("Sarvam's voice failed; the Mac's voice takes over for the rest of this session")
+
+        voice_name += ", the Mac's voices as backup"
     pipeline = Pipeline([
         transport.input(),
         VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=VAD_STOP_S))),
-        stt,
+        listening.processor,
         UserTurnProcessor(),
         brain,
-        tts,
+        voice,
+        LineWatch(brain.line_done),
         transport.output(),
     ])
     task = PipelineWorker(pipeline, params=PipelineParams(audio_in_sample_rate=IN_RATE, audio_out_sample_rate=OUT_RATE),
@@ -400,7 +495,9 @@ async def run(websocket: WebSocket, session_id: str, respond: Respond, decode_im
         log.info("voice session=%s: the phone disconnected after %.0f s", session_id[:8], time.perf_counter() - t0)
         await task.cancel(reason="the phone disconnected")
 
-    log.info("voice session=%s: pipeline started (deepgram nova-3 multi, %d keyterms, %s)", session_id[:8], len(names), voice_name)
+    log.info("voice session=%s: pipeline started (deepgram nova-3 multi %s, %d keyterms%s; %s)", session_id[:8],
+             "+".join(DEEPGRAM_LANGUAGE_HINTS), len(names),
+             ", Sarvam listening as backup" if listening.sarvam is not None else ", no backup listener", voice_name)
     try:
         await PipelineRunner(handle_sigint=False).run(task)
     finally:

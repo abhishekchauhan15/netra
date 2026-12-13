@@ -22,7 +22,7 @@ from .vision import Answer
 log = logging.getLogger("netra.guardrails")
 
 ACTIONS = ("none", "note", "contact", "event", "call", "weather", "search", "navigate", "nearby", "whereami",
-           "save_place", "whatsapp", "emergency_contact")
+           "save_place", "whatsapp", "emergency_contact", "start_route")
 READING_INTENTS = ("read", "document")
 MAX_REPLY_CHARS = 600   # about 40 seconds of speech; a longer text is read in parts (reading.py), not in one go
 

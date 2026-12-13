@@ -129,6 +129,11 @@ async def transcribe(wav: bytes, names: list[str] | None = None) -> tuple[str, s
     return await _sarvam_stt(wav)
 
 
+async def transcribe_sarvam(wav: bytes) -> tuple[str, str]:
+    """Sarvam's listener whatever the STT provider is: the voice pipeline's backup when Deepgram stops (voice_fallback.py)."""
+    return await _sarvam_stt(wav)
+
+
 async def _sarvam_stt(wav: bytes) -> tuple[str, str]:
     files = {"file": ("speech.wav", wav, "audio/wav")}
     data = {"model": settings.sarvam_stt_model, "language_code": "unknown", "keyterms": json.dumps(KEYTERMS)}

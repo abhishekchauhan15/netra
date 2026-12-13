@@ -405,3 +405,31 @@ def test_the_server_keeps_the_mode_in_step_with_what_it_told_the_phone(monkeypat
     monkeypatch.setattr(rec.brain, "say", no_speech)
     asyncio.run(rec.brain.answer("a question", "en-IN", None, {}))
     assert rec.brain.ctx["mode"] == mode
+
+
+# ---------------------------------------------------------------- a language nobody here speaks, and the turn's audio
+@pytest.mark.parametrize("heard,lang,heard_as", [("te-IN", "hi-IN", "te-IN"), ("id-IN", "hi-IN", "id-IN"), ("kn-IN", "kn-IN", "")])
+def test_a_language_they_dont_speak_keeps_their_last_one_and_the_model_gets_the_audio(heard, lang, heard_as):
+    got = {}
+
+    async def respond(session_id, question, language, **kw):
+        got.update(question=question, language=language, **kw)
+        return {"reply": "ok", "reply_language": language}
+    rec = Recorder(respond)
+    rec.brain.good_lang = "hi-IN"   # their last real language
+
+    async def no_speech(*a, **kw):
+        return None
+    rec.brain.say = no_speech
+
+    async def run():
+        rec.brain.create_task = lambda coro, name=None: asyncio.get_running_loop().create_task(coro)   # no pipecat runner here
+        rec.brain.turn_audio = bytearray(b"\x01\x00" * 16000)   # one second of their turn
+        rec.brain.words, rec.brain.lang = ["బ్రిల్ యువర్ ఎన్ గైటెడ్ మోడ్"], heard
+        rec.brain.turn_ended_at = rec.brain.last_transcript_at = 0.0
+        await rec.brain._settle_then_answer()
+        await asyncio.sleep(0.05)   # the answer runs as its own task
+    asyncio.run(run())
+    assert got["language"] == lang and got["heard_as"] == heard_as
+    assert got["wav"][:4] == b"RIFF" and len(got["wav"]) > 32000
+    assert rec.brain.turn_audio is None   # not kept after the turn

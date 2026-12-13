@@ -44,7 +44,7 @@ const MAX_REFRAME_RETRIES = 2;
 const state = {
   serverSpeech: false,     // Sarvam STT/TTS available on the server
   mode: "off",             // off (before the first tap, or demo) | walk | guide | paused (see setMode)
-  lastActive: "walk",      // walk or guide: what "start" (guide_on), Resume and a camera that came back return to
+  lastActive: "guide",     // walk or guide: what "start" (guide_on), Resume and a camera that came back return to
   tapped: false,           // the user tapped to talk, so this question needs no "Netra" even while paused
   micError: "",            // why the microphone can't be used ("" = it works)
   serverVoice: false,      // the server makes the speech (needed on iPhone, see speak())
@@ -323,7 +323,7 @@ function reportMedia(event, extra = {}) {
   const cam = els.video.srcObject?.getVideoTracks()[0], mic = state.stream?.getAudioTracks()[0];
   const brief = (t) => t && { state: t.readyState, muted: t.muted };
   const v = els.video;
-  const info = { event, ...extra, cam: brief(cam), mic: brief(mic), facing: state.cameraFacing,
+  const info = { event, ...extra, mode: state.mode, activity: state.activity, cam: brief(cam), mic: brief(mic), facing: state.cameraFacing,
     video: { w: v.videoWidth, h: v.videoHeight, ready: v.readyState, paused: v.paused }, audio: earCtx?.state, talking: selfSound.talking, browserVoice: state.browserVoice };
   fetch("/api/client-log", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(info) })
     .then((r) => { if (!r.ok) console.warn("Netra couldn't log camera state: HTTP " + r.status); },
@@ -783,7 +783,7 @@ const PHRASE = {
   webcam: { en: "This camera faces you, so I can only see what's behind you. For walking, use the phone's back camera.", hi: "यह कैमरा आपकी तरफ़ है, इसलिए मुझे सिर्फ़ आपके पीछे का दिखता है। चलने के लिए फ़ोन का पीछे वाला कैमरा इस्तेमाल कीजिए।", kn: "ಈ ಕ್ಯಾಮೆರಾ ನಿಮ್ಮ ಕಡೆ ಇದೆ, ಹಾಗಾಗಿ ನಿಮ್ಮ ಹಿಂದೆ ಇರುವುದು ಮಾತ್ರ ಕಾಣುತ್ತೆ. ನಡೆಯಲು ಫೋನಿನ ಹಿಂದಿನ ಕ್ಯಾಮೆರಾ ಬಳಸಿ." },
   depthOn: { en: "Obstacle warning is on.", hi: "रुकावट की चेतावनी चालू है।", kn: "ಅಡ್ಡಿ ಎಚ್ಚರಿಕೆ ಆನ್ ಆಗಿದೆ." },
   depthOff: { en: "Obstacle warning doesn't work on this phone. I can't warn you about poles or walls. Use your cane.", hi: "इस फ़ोन पर रुकावट की चेतावनी काम नहीं कर रही। खंभे या दीवार के बारे में मैं नहीं बता पाऊँगी। छड़ी इस्तेमाल कीजिए।", kn: "ಈ ಫೋನ್‌ನಲ್ಲಿ ಅಡ್ಡಿ ಎಚ್ಚರಿಕೆ ಕೆಲಸ ಮಾಡ್ತಿಲ್ಲ. ಕಂಬ ಅಥವಾ ಗೋಡೆ ಬಗ್ಗೆ ಹೇಳೋಕೆ ಆಗಲ್ಲ. ಕೋಲು ಬಳಸಿ." },
-  tripGo: { en: "Okay. Finding where you are. Directions can be ten metres off, so trust your cane.", hi: "ठीक है। देख रही हूँ आप कहाँ हैं। रास्ता दस मीटर इधर-उधर हो सकता है, छड़ी पर भरोसा रखिए।", kn: "ಸರಿ. ನೀವು ಎಲ್ಲಿದ್ದೀರಿ ನೋಡ್ತಿದ್ದೀನಿ. ದಾರಿ ಹತ್ತು ಮೀಟರ್ ಆಚೀಚೆ ಇರಬಹುದು, ಕೋಲನ್ನು ನಂಬಿ." },
+  tripGo: { en: "Okay, let's go.", hi: "ठीक है, चलिए।", kn: "ಸರಿ, ಹೋಗೋಣ." },   // short: the first direction follows (the user, 2026-12-13)
   tripAgain: { en: "Okay. Say the name again, slowly, with the area or a landmark.", hi: "ठीक है। नाम फिर से धीरे से कहिए, इलाके या पास की जगह के साथ।", kn: "ಸರಿ. ಹೆಸರು ನಿಧಾನವಾಗಿ ಮತ್ತೆ ಹೇಳಿ, ಏರಿಯಾ ಅಥವಾ ಹತ್ತಿರದ ಜಾಗದ ಜೊತೆ." },
   tripNo: { en: "Okay, cancelled.", hi: "ठीक है, रद्द किया।", kn: "ಸರಿ, ರದ್ದು ಮಾಡಿದೆ." },
   tripStop: { en: "Directions stopped. I'm still watching the path.", hi: "रास्ता बताना बंद किया। रास्ते पर नज़र अब भी है।", kn: "ದಾರಿ ಹೇಳೋದು ನಿಲ್ಲಿಸಿದೆ. ದಾರಿ ಮೇಲೆ ಗಮನ ಇನ್ನೂ ಇದೆ." },
@@ -1236,7 +1236,7 @@ async function boot() {
   watchConnection();
   tellArea();
   ear.saved();
-  setMode("walk"); // the one required tap is done: walk mode (warnings with steering, look ahead, questions)
+  setMode("guide"); // the one required tap is done: guide mode first (the user, 2026-12-13); "walk me through" or a route -> walk
 }
 
 els.start.addEventListener("click", boot, { once: true });
