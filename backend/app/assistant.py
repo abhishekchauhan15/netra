@@ -8,14 +8,16 @@ an honest sentence, so Netra never says it saved or called something it didn't.
 import asyncio
 import json
 import logging
+import random
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
-from . import lookup, places
+from . import guardrails, lookup, places
 from .config import settings
 from .memory import MemoryStore
 from .vision import GEMINI_NETWORK, Answer, Turn, VisionError, answer, get_gemini
@@ -52,6 +54,10 @@ SAY = {
         "en": "The map shows no {} within two kilometres. There may be one that isn't on the map.",
         "hi": "नक्शे पर दो किलोमीटर के अंदर {} नहीं दिख रहा। हो सकता है नक्शे में न हो।",
         "kn": "ಎರಡು ಕಿಲೋಮೀಟರ್ ಒಳಗೆ ಮ್ಯಾಪ್‌ನಲ್ಲಿ {} ಕಾಣಿಸ್ತಿಲ್ಲ. ಮ್ಯಾಪ್‌ನಲ್ಲಿ ಇಲ್ಲದೇ ಇರಬಹುದು."},
+    "none_walkable": {
+        "en": "The map shows no {} within walking distance. There may be one that isn't on the map.",
+        "hi": "नक्शे पर पैदल दूरी में कोई {} नहीं दिख रहा। हो सकता है नक्शे में न हो।",
+        "kn": "ನಡೆಯುವ ದೂರದಲ್ಲಿ ಮ್ಯಾಪ್‌ನಲ್ಲಿ {} ಕಾಣಿಸ್ತಿಲ್ಲ. ಮ್ಯಾಪ್‌ನಲ್ಲಿ ಇಲ್ಲದೇ ಇರಬಹುದು."},
     "too_far": {
         "en": "{} is about {} away, too far to walk. Take a bus or an auto.",
         "hi": "{} लगभग {} दूर है, पैदल के लिए बहुत दूर। बस या ऑटो लीजिए।",
@@ -72,11 +78,58 @@ SAY = {
         "en": "{} is {} away, about {} minutes on foot. Shall I guide you there?",
         "hi": "{} {} दूर है, पैदल लगभग {} मिनट। रास्ता बताऊँ?",
         "kn": "{} {} ದೂರ ಇದೆ, ನಡೆದರೆ ಸುಮಾರು {} ನಿಮಿಷ. ದಾರಿ ತೋರಿಸಲಾ?"},
+    # "nearest pharmacy": the kind first, then the place, so they hear what was found before its name
+    "offer_nearest": {
+        "en": "The nearest {} is {}. It's {} away, about {} minutes on foot. Do you want to go there?",
+        "hi": "सबसे नज़दीकी {} {} है। वह {} दूर है, पैदल लगभग {} मिनट। चलें?",
+        "kn": "ಹತ್ತಿರದ {}: {}. ಅದು {} ದೂರ, ನಡೆದರೆ ಸುಮಾರು {} ನಿಮಿಷ. ಹೋಗೋಣವಾ?"},
+    "you_are": {
+        "en": "You're at {}.",
+        "hi": "आप {} पर हैं।",
+        "kn": "ನೀವು {} ಹತ್ತಿರ ಇದ್ದೀರಿ."},
+    "find_nearest": {
+        "en": "Let me find the nearest {}.",
+        "hi": "सबसे नज़दीकी {} ढूँढ रही हूँ।",
+        "kn": "ಹತ್ತಿರದ {} ಹುಡುಕ್ತಿದ್ದೀನಿ."},
+    "find_place": {
+        "en": "Let me find the way to {}.",
+        "hi": "{} का रास्ता ढूँढ रही हूँ।",
+        "kn": "{} ಗೆ ದಾರಿ ಹುಡುಕ್ತಿದ್ದೀನಿ."},
     "empty": {
         "en": "I didn't catch what to save. Please say it again.",
         "hi": "क्या सेव करना है, समझ नहीं आया। फिर से बोलिए।",
         "kn": "ಏನು ಸೇವ್ ಮಾಡಬೇಕು ಅಂತ ಗೊತ್ತಾಗಲಿಲ್ಲ. ಮತ್ತೆ ಹೇಳಿ."},
 }
+# Said while the answer is still being found (voice only), so they aren't left in silence. One is picked at random each
+# time, never the same one twice in a row, so it doesn't sound like a recording.
+FILLERS = {
+    "looking": {   # a place search: "nearest pharmacy", "take me to …"
+        "en": ["Okay, let me look this up for you.", "Sure, let me find that for you.", "Okay, I'm looking it up.",
+               "Alright, let me check the map."],
+        "hi": ["ठीक है, मैं देखती हूँ।", "ज़रूर, अभी ढूँढती हूँ।", "ठीक है, नक्शे में देखती हूँ।", "अच्छा, अभी पता करती हूँ।"],
+        "kn": ["ಸರಿ, ನೋಡ್ತೀನಿ.", "ಆಯ್ತು, ಹುಡುಕ್ತೀನಿ.", "ಸರಿ, ಮ್ಯಾಪ್‌ನಲ್ಲಿ ನೋಡ್ತೀನಿ.", "ಒಂದು ನಿಮಿಷ, ಹುಡುಕಿ ಹೇಳ್ತೀನಿ."]},
+    "checking": {   # the web, the weather, "where am I"
+        "en": ["Let me check that for you.", "I'm checking on it.", "One moment, I'm looking it up.", "Let me find out."],
+        "hi": ["मैं पता करती हूँ।", "एक मिनट, देख रही हूँ।", "रुकिए, पता करके बताती हूँ।", "अभी चेक करती हूँ।"],
+        "kn": ["ಒಂದು ನಿಮಿಷ, ಹುಡುಕ್ತೀನಿ.", "ಚೆಕ್ ಮಾಡ್ತೀನಿ.", "ಸ್ವಲ್ಪ ತಾಳಿ, ನೋಡಿ ಹೇಳ್ತೀನಿ.", "ನೋಡ್ತಾ ಇದ್ದೀನಿ."]},
+    "wait": {   # anything else that is slow (the picture, the model): said after a few seconds of silence
+        "en": ["One moment.", "Just a second.", "I'm checking on it.", "Let me check this for you.", "Give me a moment.",
+               "Working on it.", "Hold on, I'm looking."],
+        "hi": ["एक पल।", "बस एक सेकंड।", "मैं देख रही हूँ।", "रुकिए, पता करती हूँ।", "थोड़ा रुकिए।", "अभी बताती हूँ।"],
+        "kn": ["ಒಂದು ಕ್ಷಣ.", "ಸ್ವಲ್ಪ ತಾಳಿ.", "ನೋಡ್ತಾ ಇದ್ದೀನಿ.", "ಒಂದು ನಿಮಿಷ, ಹೇಳ್ತೀನಿ.", "ಚೆಕ್ ಮಾಡ್ತಾ ಇದ್ದೀನಿ."]},
+}
+_last_filler: dict[tuple[str, str], str] = {}
+
+
+def filler(kind: str, lang: str) -> str:
+    """A random line of this kind ("looking", "checking", "wait") in en / hi / kn, not the one said last time."""
+    pool = FILLERS[kind][lang if lang in FILLERS[kind] else "en"]
+    last = _last_filler.get((kind, lang))
+    line = random.choice([x for x in pool if x != last] or pool)
+    _last_filler[(kind, lang)] = line
+    return line
+
+
 SAVED_PLACE = {"en": "Saved this spot as {}.", "hi": "यह जगह {} के नाम से सेव की।", "kn": "ಈ ಜಾಗ {} ಅಂತ ಸೇವ್ ಆಯ್ತು."}
 WHATSAPP = {"en": "Message for {}: {} Tap the screen to open WhatsApp, then press send.",
             "hi": "{} के लिए संदेश: {} व्हाट्सऐप खोलने के लिए स्क्रीन छूइए, फिर सेंड दबाइए।",
@@ -189,6 +242,116 @@ LOOKUPS = ("weather", "search", "whereami")     # facts, put into words by the m
 TRIPS = ("navigate", "nearby")                  # a walking route, offered for a yes or no
 NEED_POSITION = ("navigate", "nearby", "whereami", "save_place")
 
+# progress(text, language, optional=False): say a short line now, while the work goes on (the voice pipeline's filler).
+# optional: skip it if something was already said for this question.
+Progress = Callable[..., Awaitable[None]]
+
+# ---------------------------------------------------------------- "nearest pharmacy", without the model
+# A kind of place: how it is said back (English, Hindi, Kannada), then other words people use for it.
+KINDS = {
+    "pharmacy": ("pharmacy", "दवा की दुकान", "ಔಷಧ ಅಂಗಡಿ", "medical shop", "medical store", "medicine shop", "medical", "chemist",
+                 "दवाई की दुकान", "दवाखाना", "फार्मेसी", "मेडिकल", "ಔಷಧಿ ಅಂಗಡಿ", "ಮೆಡಿಕಲ್", "ಫಾರ್ಮಸಿ"),
+    "hospital": ("hospital", "अस्पताल", "ಆಸ್ಪತ್ರೆ", "हॉस्पिटल", "ಹಾಸ್ಪಿಟಲ್"),
+    "clinic": ("clinic", "क्लिनिक", "ಕ್ಲಿನಿಕ್", "doctor"),
+    "atm": ("ATM", "एटीएम", "ಎಟಿಎಂ", "cash machine"),
+    "bank": ("bank", "बैंक", "ಬ್ಯಾಂಕ್"),
+    "toilet": ("public toilet", "शौचालय", "ಶೌಚಾಲಯ", "toilet", "washroom", "restroom", "bathroom", "टॉयलेट", "वॉशरूम", "ಟಾಯ್ಲೆಟ್"),
+    "bus_stop": ("bus stop", "बस स्टॉप", "ಬಸ್ ಸ್ಟಾಪ್"),
+    "bus_station": ("bus station", "बस अड्डा", "ಬಸ್ ನಿಲ್ದಾಣ", "bus stand", "बस स्टैंड", "ಬಸ್ ಸ್ಟ್ಯಾಂಡ್"),
+    "railway_station": ("railway station", "रेलवे स्टेशन", "ರೈಲು ನಿಲ್ದಾಣ", "train station", "metro station", "metro", "मेट्रो",
+                        "ಮೆಟ್ರೋ", "ರೈಲ್ವೆ ಸ್ಟೇಷನ್"),
+    "restaurant": ("restaurant", "रेस्टोरेंट", "ರೆಸ್ಟೋರೆಂಟ್"),
+    "cafe": ("cafe", "कैफ़े", "ಕೆಫೆ", "coffee shop"),
+    "police": ("police station", "पुलिस स्टेशन", "ಪೊಲೀಸ್ ಠಾಣೆ", "police", "पुलिस", "थाना", "ಪೊಲೀಸ್"),
+    "petrol_pump": ("petrol pump", "पेट्रोल पंप", "ಪೆಟ್ರೋಲ್ ಬಂಕ್", "petrol bunk", "petrol station", "ಪೆಟ್ರೋಲ್ ಪಂಪ್"),
+    "temple": ("temple", "मंदिर", "ದೇವಸ್ಥಾನ"),
+    "supermarket": ("supermarket", "सुपरमार्केट", "ಸೂಪರ್ ಮಾರ್ಕೆಟ್"),
+    "grocery": ("grocery shop", "किराना दुकान", "ದಿನಸಿ ಅಂಗಡಿ", "grocery", "kirana", "किराना", "ದಿನಸಿ"),
+    "post_office": ("post office", "डाकघर", "ಅಂಚೆ ಕಚೇರಿ"),
+    "park": ("park", "पार्क", "ಪಾರ್ಕ್"),
+    "hotel": ("hotel", "होटल", "ಹೋಟೆಲ್"),
+}
+LANGS = ("en", "hi", "kn")
+# "nearest", "near me", "is there a …", "पास में", "ಹತ್ತಿರ" (Hindi often comes back from speech-to-text in English letters)
+NEAR_WORDS = re.compile(
+    r"\b(nearest|closest|nearby|near (me|here|by)|close (by|to me)|around (me|here)|is there (an?|any)|where can i (find|get)|"
+    r"find (me )?an?|nazdee?k\w*|najdee?k\w*|nazdik\w*|paas|kareeb|karib)\b|नज़दीक|नजदीक|पास|करीब|क़रीब|ಹತ್ತಿರ|ಸಮೀಪ",
+    re.IGNORECASE)
+
+
+def _kind_words() -> list[tuple[re.Pattern, str, int]]:
+    words = [(w, kind) for kind, names in KINDS.items() for w in names]
+    words += [(w, kind) for w, kind in places.ALSO_CALLED.items()]
+    # English needs whole words ("bank" isn't in "embankment"); in Hindi and Kannada the vowel signs break \b, so match as is.
+    return [(re.compile(rf"(?<!\w){re.escape(w)}(?!\w)" if w.isascii() else re.escape(w), re.IGNORECASE), kind, len(w))
+            for w, kind in words]
+
+
+KIND_WORDS = _kind_words()
+
+
+# Words that can come right before a kind of place without naming one: "the nearest ATM", "is there a pharmacy",
+# "पास में मेडिकल", "ಹತ್ತಿರದ ಆಸ್ಪತ್ರೆ". Anything else there is a name: "Apollo Pharmacy", "SBI ATM", "Cafe Coffee Day".
+GLUE = {
+    "the", "a", "an", "any", "some", "nearest", "closest", "nearby", "near", "find", "me", "to", "is", "there", "where",
+    "wheres", "where's", "what's", "whats", "for", "of", "open", "good", "local", "another", "other", "go", "take", "get",
+    "show", "need", "want", "looking", "search", "please", "netra", "hey", "ok", "okay", "my", "our", "us", "i", "can",
+    "mein", "paas", "nazdeek", "najdeek", "nazdik", "sabse", "koi", "ki", "ka", "ke", "ek", "kareeb", "karib", "yahan",
+    "aaspaas", "mujhe",
+    "में", "पास", "नज़दीक", "नजदीक", "नज़दीकी", "नजदीकी", "सबसे", "कोई", "की", "का", "के", "एक", "करीब", "क़रीब", "यहाँ",
+    "यहां", "आसपास", "मेरे", "मुझे", "कहाँ", "कहां",
+    "ಹತ್ತಿರ", "ಹತ್ತಿರದ", "ಹತ್ತಿರದಲ್ಲಿ", "ಸಮೀಪ", "ಸಮೀಪದ", "ಯಾವುದಾದರೂ", "ಒಂದು", "ಇಲ್ಲಿ", "ನನಗೆ", "ನನ್ನ", "ಎಲ್ಲಿ",
+}
+
+
+# Words that can follow it, in English letters: "pharmacy near me", "ATM kahan hai". Any other word makes it a name:
+# "Cafe Coffee Day". (Hindi and Kannada endings join the word itself, "ಆಸ್ಪತ್ರೆಗೆ", so they aren't checked.)
+AFTER = {
+    "near", "nearby", "around", "close", "here", "please", "to", "from", "is", "are", "that", "thats", "that's", "which",
+    "open", "within", "me", "for", "now", "nearest", "closest", "store", "shop", "netra",
+    "kahan", "kahaan", "kidhar", "hai", "mein", "ke", "ki", "ka", "tak", "chahiye", "batao", "le", "chalo",
+}
+
+
+def kind_in(text: str) -> str | None:
+    """The one kind of place named in the text, or None (none, two different ones, or a named one such as "Apollo
+    Pharmacy": let the model sort it out)."""
+    hits = sorted(((m.start(), m.end(), kind, n) for rx, kind, n in KIND_WORDS for m in rx.finditer(text)), key=lambda h: -h[3])
+    if not hits:
+        return None
+    start, end, kind, _ = hits[0]   # the longest: "medical store", not "medical"
+    others = {k for s, e, k, _ in hits[1:] if k != kind and (e <= start or s >= end)}
+    before = re.findall(r"[\w'’ऀ-ॿಀ-೿]+", text[:start])
+    if before and before[-1].casefold().replace("’", "'") not in GLUE:
+        return None   # "Apollo Pharmacy" is a name, and the model keeps names (prompts.py, the DMart fix)
+    after = re.match(r"\W*([\w'’]+)", text[end:])
+    if after and after.group(1).isascii() and after.group(1).casefold().replace("’", "'") not in AFTER:
+        return None   # "Cafe Coffee Day"
+    return None if others else kind
+
+
+def quick_trip(question: str, language: str = "") -> Answer | None:
+    """"Where's the nearest pharmacy?" / "पास में ATM कहाँ है?" / "ಹತ್ತಿರ ಆಸ್ಪತ್ರೆ ಎಲ್ಲಿದೆ?": a nearby search that doesn't
+    need the model (2-5 s, and its 503s, measured 2026-12-13). A name ("nearest DMart") or anything unclear still goes to it."""
+    if not NEAR_WORDS.search(question) or not (kind := kind_in(question)):
+        return None
+    if re.search(r"[ऀ-ॿ]", question):
+        lang = "hi"
+    elif re.search(r"[ಀ-೿]", question):
+        lang = "kn"
+    else:   # English letters: English, or Hindi as the speech-to-text spelled it
+        lang = (language or "en").split("-")[0] if (language or "en").split("-")[0] in LANGS else "en"
+    return Answer(reply="", reply_language=f"{lang}-IN", status="answered", intent="assistant", scene="",
+                  action={"type": "nearby", "title": kind}, model="rules")
+
+
+AT_ROAD = {"en": "on {}", "hi": "{} पर", "kn": "{} ಬಳಿ"}   # a place the map has no name for, by its road
+
+
+def kind_name(kind: str, lang: str) -> str:
+    names = KINDS.get(kind)
+    return names[LANGS.index(lang)] if names else kind.replace("_", " ")
+
 
 def needs_location(ans: Answer, lat: float | None, lon: float | None) -> bool:
     act = ans.action or {}
@@ -220,7 +383,7 @@ async def look_up(ans: Answer, question: str, language: str, history: list[Turn]
     elif kind == "whereami":
         facts = await places.where(lat, lon)
     else:
-        facts = await lookup.web_search(title or question)
+        facts = await lookup.web_search(guardrails.scrub_query(title or question))
     log.info("lookup %s %r -> %d characters", kind, title, len(facts))
     second = await answer(f"[LOOKUP] They asked: {question}\nResult of the {kind}:\n{facts}", language, None, history, [])
     ans.reply, ans.reply_language, ans.status = second.reply, second.reply_language, second.status
@@ -268,17 +431,44 @@ async def guess_names(heard: str, question: str, wav: bytes | None, spot: str, a
     return [n.strip() for n in names if n.strip()][:3]
 
 
-async def plan_trip(ans: Answer, memory: MemoryStore, lat: float, lon: float, question: str = "", wav: bytes | None = None) -> dict | None:
-    """Find the place and a walking route to it. Returns the offer the phone holds until they say yes."""
+async def tell_where(progress: Progress, lat: float, lon: float, then: str, lang: str) -> None:
+    """"You're at 60 Feet Road, Singasandra. Let me find the nearest pharmacy." One map lookup (cached per ~10 m); while
+    it is being said, the search runs. Without the address they still hear what is being looked for."""
+    try:
+        spot = places.spoken_spot(await places.address(lat, lon))
+    except VisionError as e:
+        log.warning("couldn't name the spot they're at, saying only what I'm looking for: %s", e.message)
+        spot = ""
+    await progress((SAY["you_are"][lang].format(spot) + " " if spot else "") + then, f"{lang}-IN")
+
+
+async def plan_trip(ans: Answer, memory: MemoryStore, lat: float, lon: float, question: str = "", wav: bytes | None = None,
+                    progress: Progress | None = None) -> dict | None:
+    """Find the place and a walking route to it. Returns the offer the phone holds until they say yes.
+    progress (voice only): tell them where they are and what is being looked for before searching."""
     lang = _lang(ans)
     kind, title = ans.action["type"], ans.action.get("title", "").strip()
     saved = next((i for i in memory.list() if i["id"] == ans.memory_match and i.get("kind") == "place"), None)
     ans.action = {}
+    # about 1 km: enough to debug from, not their exact spot
+    log.info("trip: %s asked for %s %r (saved place: %s) from about %.2f,%.2f", ans.model or "model", kind, title, bool(saved), lat, lon)
+    category = None
+    if title and not (kind == "navigate" and saved):
+        if category := places.category_of(title):   # "take me to the nearest ATM" is a kind of place, not a name
+            kind, title = "nearby", category
+        else:
+            title = places.plain_name(title) or title   # "nearest DMart" is a DMart, whichever is closest
+    if progress and (title or saved):
+        if category:
+            then = SAY["find_nearest"][lang].format(kind_name(category, lang))
+        elif kind == "nearby":
+            then = SAY["find_nearest"][lang].format(title)
+        else:
+            then = SAY["find_place"][lang].format(saved["label"] if saved else title)
+        await tell_where(progress, lat, lon, then, lang)
     if kind == "navigate" and saved:
         place = {"name": saved["label"], "area": "", "lat": saved["lat"], "lon": saved["lon"]}
     elif title:
-        if category := places.category_of(title):   # "take me to the nearest ATM" is a kind of place, not a name
-            kind, title = "nearby", category
         place = await (places.find if kind == "navigate" else places.nearby)(title, lat, lon)
     else:
         place = None
@@ -298,7 +488,8 @@ async def plan_trip(ans: Answer, memory: MemoryStore, lat: float, lon: float, qu
             ans.reply = SAY["did_you_mean"][lang].format(title, OR[lang].join(names[:2]))
             return None
     if not place or (absurd and not guessed):
-        ans.reply = SAY["no_place" if kind == "navigate" else "none_near"][lang].format(title.replace("_", " "))
+        why = "no_place" if kind == "navigate" else "none_near" if title in places.CATEGORIES else "none_walkable"
+        ans.reply = SAY[why][lang].format(title.replace("_", " "))
         return None
     name = place["name"] + (f", {place['area']}" if place["area"] else "")
     straight = places.distance_m(lat, lon, place["lat"], place["lon"])
@@ -309,7 +500,14 @@ async def plan_trip(ans: Answer, memory: MemoryStore, lat: float, lon: float, qu
         ans.reply = SAY["here"][lang].format(name)
         return None
     route = await places.route(lat, lon, place["lat"], place["lon"])
-    ans.reply = SAY["guess" if guessed else "offer"][lang].format(name, _far(route["distance_m"], lang), route["minutes"]).replace(" 1 minutes", " 1 minute")
+    far_away = _far(route["distance_m"], lang)
+    if category and not guessed:
+        unnamed = place["name"] == (places.UNNAMED.get(category) or category.replace("_", " "))
+        called = AT_ROAD[lang].format(place["area"]) if unnamed and place["area"] else name   # "is on 60 Feet Road", not "is medical shop"
+        ans.reply = SAY["offer_nearest"][lang].format(kind_name(category, lang), called, far_away, route["minutes"])
+    else:
+        ans.reply = SAY["guess" if guessed else "offer"][lang].format(name, far_away, route["minutes"])
+    ans.reply = ans.reply.replace(" 1 minutes", " 1 minute")
     return {"type": "route_offer", "name": place["name"], "to": [place["lat"], place["lon"]], "route": route, "guess": guessed}
 
 

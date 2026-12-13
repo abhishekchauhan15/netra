@@ -3,7 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chooseSide, findObstacles } from "../frontend/obstacles.js";
 import { Trip } from "../frontend/nav.js";
-import { News, Tips } from "../frontend/news.js";
+import { News, Tips, believable } from "../frontend/news.js";
+import { iou, reconcile, SERVER_FRESH_MS } from "../frontend/reconcile.js";
 
 const W = 252, H = 448, VFOV = 62, CAM = 1.3;
 /** Flat ground seen from chest height, plus upright boxes {x0,x1 (m, sideways), d, top, bottom (m above ground)}. */
@@ -115,11 +116,14 @@ test("the iPhone walk: standing near one thing at a jumpy 0.8-1.8 m for 5 minute
   assert.ok(said.filter((x) => x.startsWith("say")).length <= 2, said.join(", "));
   assert.ok(said.filter((x) => x.startsWith("beep")).length <= 1, said.join(", "));
 });
-test("walking up to something: steer, then stop, then only beeps while getting closer", () =>
-  assert.deepEqual(hear((s) => Math.max(0.5, 4 - s), 30), ["say steer", "say stop", "beep stop", "beep stop"]));
+test("walking up to something: steer, stop, beeps while getting closer, then two reminders while still blocked", () =>
+  assert.deepEqual(hear((s) => Math.max(0.5, 4 - s), 30), ["say steer", "say stop", "beep stop", "beep stop", "remind stop", "remind stop"]));
 test("the next obstacle after passing one is announced; so is the same one after it was gone", () => {
-  assert.deepEqual(hear((s) => (s < 12 ? 1.2 : 4 - (s - 12) * 0.1), 20).slice(0, 2), ["say stop", "say steer"]);
-  assert.deepEqual(hear((s) => (s > 5 && s < 20 ? null : 1.2), 30), ["say stop", "say stop"]);
+  const heard = hear((s) => (s < 12 ? 1.2 : 4 - (s - 12) * 0.1), 20);
+  assert.equal(heard[0], "say stop");
+  assert.ok(heard.indexOf("say steer") > 0, heard.join(", "));      // the next one is still announced after the reminders
+  // in the way 5 s (Stop + a reminder), gone 15 s, back 10 s (Stop again + its two reminders)
+  assert.deepEqual(hear((s) => (s > 5 && s < 20 ? null : 1.2), 30), ["say stop", "remind stop", "say stop", "remind stop", "remind stop"]);
 });
 test("a second obstacle right behind the first still gets at least a beep", () =>
   assert.deepEqual(hear((s) => (s < 3 ? 1.2 : s < 6 ? 3.5 : 1.2), 8), ["say stop", "beep stop"]));
@@ -158,3 +162,105 @@ test("side: with nothing else to go on, the side with fewer named things", () =>
   const tracks = [box, { zone: "left", area: 0.2 }];
   assert.equal(chooseSide(null, tracks, box).side, "right");
 });
+
+test("a vehicle needs a sure, repeated sighting; a chair doesn't (plastic-covered chair called 'motorcycle', 2026-12-12)", () => {
+  assert.equal(believable("bike", 0.5, 10), false);   // seen often but unsure
+  assert.equal(believable("bike", 0.8, 2), false);    // sure but only a flicker
+  assert.equal(believable("bike", 0.65, 3), true);
+  assert.equal(believable("car", 0.59, 20), false);
+  assert.equal(believable("chair", 0.46, 1), true);   // non-vehicles keep the detector's own 0.45 bar
+  assert.equal(believable("obstacle", undefined, undefined), true);   // the depth check's unnamed obstacle
+});
+
+test("the Mac renames what the phone misnamed (plastic-covered chair called 'motorcycle', 2026-12-12)", () => {
+  const server = { capturedAt: 1000, objects: [{ label: "chair", score: 0.8, box: [0.1, 0.4, 0.5, 0.5] }] };
+  const bike = { name: "motorcycle", box: [0.12, 0.38, 0.5, 0.55] };
+  assert.deepEqual(reconcile(bike, server, 1200), { name: "chair", verdict: "renamed", from: "motorcycle" });
+  // not sure enough to rename: kept, and counted as the same thing
+  const unsure = { capturedAt: 1000, objects: [{ label: "chair", score: 0.4, box: [0.1, 0.4, 0.5, 0.5] }] };
+  assert.deepEqual(reconcile(bike, unsure, 1200), { name: "motorcycle", verdict: "confirmed" });
+});
+
+test("a vehicle the Mac doesn't see on a recent picture is dropped; other things and old answers are kept", () => {
+  const server = { capturedAt: 1000, objects: [{ label: "person", score: 0.9, box: [0.7, 0.1, 0.1, 0.3] }] };
+  const car = { name: "car", box: [0.1, 0.4, 0.3, 0.3] }, chair = { name: "chair", box: [0.1, 0.4, 0.3, 0.3] };
+  assert.equal(reconcile(car, server, 1500).verdict, "vetoed");
+  assert.equal(reconcile(car, server, 2000).verdict, "");          // the Mac's picture is too old to dismiss a car
+  assert.equal(reconcile(chair, server, 1500).verdict, "");        // the Mac may just miss a chair
+  assert.equal(reconcile(car, server, 1000 + SERVER_FRESH_MS + 1).verdict, "");
+  assert.equal(reconcile(car, null, 1500).verdict, "");            // no Mac answer: the phone works alone
+});
+
+test("box overlap", () => {
+  assert.equal(iou([0, 0, 1, 1], [0, 0, 1, 1]), 1);
+  assert.equal(iou([0, 0, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]), 0);
+  assert.ok(Math.abs(iou([0, 0, 0.5, 1], [0.25, 0, 0.5, 1]) - 1 / 3) < 1e-9);
+});
+
+test("an unnamed obstacle off the lane's middle is passed on its far side (walk log 2026-12-12: 'no side known')", () => {
+  const r = find([{ x0: -0.4, x1: 0.05, d: 1.5, bottom: 0, top: 1 }]);   // sticks into the lane from the left
+  assert.ok(r.ahead && r.ahead.offset < -0.1, `offset ${r.ahead?.offset}`);
+  const o = { kind: "obstacle", cx: 0.5 };
+  assert.deepEqual(chooseSide({ left: 2.3, right: 2.3, offset: r.ahead.offset }, [], o), { side: "right", why: "away from it" });
+  assert.equal(chooseSide({ left: 1.8, right: 2.3, offset: 0 }, [], o).side, "right");                  // 0.5 m more room
+  assert.deepEqual(chooseSide({ left: 2.3, right: 2.2, offset: 0 }, [], o), { side: "left", why: "room both sides" });
+  assert.equal(chooseSide({ left: 1.4, right: 1.3, offset: 0 }, [], o).side, "");                       // tight both sides
+});
+
+test("still blocked after the 'Stop': two short reminders 4 s apart, then beeps", () => {
+  const news = new News(), chair = { kind: "chair", zone: "ahead", d: 1.2 };
+  news.see([chair], 0);
+  assert.equal(news.judge(chair, "stop", 0), "say");
+  assert.equal(news.judge(chair, "stop", 2000), "");          // too soon
+  news.see([chair], 4000); assert.equal(news.judge(chair, "stop", 4000), "remind");
+  news.see([chair], 8000); assert.equal(news.judge(chair, "stop", 8000), "remind");
+  news.see([chair], 12000); assert.notEqual(news.judge(chair, "stop", 12000), "remind");
+  const closer = { ...chair, d: 0.5 };
+  news.see([closer], 12500); assert.equal(news.judge(closer, "stop", 12500), "beep");
+});
+
+test("renaming into a household fixture needs 0.75 (the covered chair was a 'sink'/'toilet' at 0.51-0.66)", () => {
+  const at = (label, score) => ({ capturedAt: 0, objects: [{ label, score, box: [0.1, 0.4, 0.5, 0.5] }] });
+  const thing = { name: "motorcycle", box: [0.1, 0.4, 0.5, 0.5] };
+  assert.equal(reconcile(thing, at("toilet", 0.66), 100).verdict, "confirmed");   // not sure enough: kept as one thing
+  assert.equal(reconcile(thing, at("toilet", 0.8), 100).name, "toilet");
+  assert.equal(reconcile(thing, at("chair", 0.55), 100).name, "chair");
+});
+
+// ---------------------------------------------------------------- voice socket (voice-util.js)
+import { Batcher, backoffMs, downsampleToInt16, int16ToFloat32, spokenByServer } from "../frontend/voice-util.js";
+
+test("mic frames are downsampled to 16 kHz Int16 with the right length and level", () => {
+  const sine = Float32Array.from({ length: 4800 }, (_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / 48000));
+  const pcm = downsampleToInt16(sine, 48000, 16000);
+  assert.equal(pcm.length, 1600);   // 100 ms
+  const peak = Math.max(...pcm.map(Math.abs));
+  assert.ok(peak > 0.45 * 0x7fff && peak <= 0.5 * 0x7fff + 1, `peak ${peak}`);
+  assert.throws(() => downsampleToInt16(sine, 0, 16000), /bad sample rates/);
+});
+test("clipping input stays within Int16", () => {
+  const loud = new Float32Array(480).fill(3);
+  assert.equal(Math.max(...downsampleToInt16(loud, 48000)), 0x7fff);
+  assert.equal(Math.min(...downsampleToInt16(loud.map((x) => -x), 48000)), -0x8000);
+});
+test("server PCM16 becomes floats in -1..1, odd trailing byte ignored", () => {
+  const bytes = new Int16Array([0, 0x7fff, -0x8000, 16384]);
+  const f = int16ToFloat32(bytes.buffer);
+  assert.deepEqual([...f].map((x) => +x.toFixed(3)), [0, 1, -1, 0.5]);
+  assert.equal(int16ToFloat32(new Uint8Array(5).buffer).length, 2);
+});
+test("the batcher hands out about 100 ms chunks and keeps the remainder", () => {
+  const b = new Batcher(16000, 100);
+  assert.equal(b.push(new Int16Array(1000)), null);
+  const chunk = b.push(new Int16Array(700).fill(7));
+  assert.equal(chunk.length, 1700);
+  assert.equal(chunk[1000], 7);
+  assert.equal(b.take(), null);
+});
+test("the server speaks an answer only when it says so and there's a reply", () => {
+  assert.equal(spokenByServer({ spoken: true, reply: "Five hundred rupees." }), true);
+  assert.equal(spokenByServer({ spoken: true, reply: "", command: "guide_off" }), false);
+  assert.equal(spokenByServer({ spoken: false, reply: "hi" }), false);
+  assert.equal(spokenByServer({ spoken: true, reply: "x", ignored: true }), false);
+});
+test("reconnect waits double up to 10 s", () => assert.deepEqual([0, 1, 2, 3, 4, 9].map(backoffMs), [1000, 2000, 4000, 8000, 10000, 10000]));

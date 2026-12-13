@@ -21,11 +21,20 @@ WANTS_WORDS = re.compile(
     r"\bread\b|\bwhat(?:'s| is| does)? (?:it |this )?(?:written|say)|\bpadh|\bpadho\b|पढ़|पढ|क्या लिखा|ಓದು|ಓದಿ|ಏನು ಬರೆದ|ಏನ್ ಬರೆದ", re.IGNORECASE)
 READ_NOTE = (" [They asked to hear the words: intent \"read\". Give every word written on it, in order, not a summary. "
              "If part of it runs off the picture, say which side at the end.]")
+# "Read my notes", "read me the news", "read Amma's WhatsApp message": saved or web text, not what the camera sees.
+NOT_THE_PICTURE = re.compile(
+    r"\b(?:notes?|reminders?|meetings?|events?|contacts?|messages?|whatsapp|news|weather|e-?mails?)\b|"
+    r"नोट|मैसेज|संदेश|ख़बर|खबर|समाचार|मौसम|ನೋಟ್|ಮೆಸೇಜ್|ಸಂದೇಶ|ಸುದ್ದಿ|ಹವಾಮಾನ", re.IGNORECASE)
 
 
 def mark(question: str) -> str:
     """The question as the model gets it: with the reading instruction added when they asked to read."""
     return question + READ_NOTE if WANTS_WORDS.search(question) else question
+
+
+def asks_to_read(question: str) -> bool:
+    """They want the words printed on what the camera sees (ocr.py reads those with Firecrawl before asking the model)."""
+    return bool(WANTS_WORDS.search(question)) and not NOT_THE_PICTURE.search(question)
 
 
 _pages: dict[str, dict] = {}   # session -> {"parts": [...], "lang": "en-IN", "at": time}

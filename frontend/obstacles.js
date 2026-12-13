@@ -15,7 +15,8 @@ const quantile = (a, q) => a.sort((x, y) => x - y)[Math.min(a.length - 1, Math.f
 /**
  * depth: Float32Array w*h, bigger = closer. opts: { vfovDeg, pitchDeg (camera tilted down = +), heightM }
  * Returns { ok: false, why } when the ground can't be found, else
- * { ok: true, r2, ahead: { d, area } | null, left: m, right: m }  (left/right = nearest thing to each side, or Infinity)
+ * { ok: true, r2, ahead: { d, area, offset } | null, left: m, right: m }  (left/right = nearest thing to each side, or Infinity;
+ *   offset = where the nearest part of the obstacle sits across the walking lane, metres, - = left)
  */
 export function findObstacles(depth, w, h, { vfovDeg, pitchDeg = 0, heightM }) {
   const f = h / 2 / Math.tan((vfovDeg * Math.PI) / 360);
@@ -42,7 +43,7 @@ export function findObstacles(depth, w, h, { vfovDeg, pitchDeg = 0, heightM }) {
   if (!(fit.s > 0) || fit.r2 < MIN_R2) return { ok: false, why: "no clear ground", r2: fit.r2 };
 
   // 2. Everything standing on it, inside the walking lane.
-  const lane = [], side = { left: [], right: [] };
+  const lane = [], laneOut = [], side = { left: [], right: [] };
   let counted = 0;
   for (let y = 0; y < h; y += 2) {
     const g = drop(y);
@@ -52,13 +53,17 @@ export function findObstacles(depth, w, h, { vfovDeg, pitchDeg = 0, heightM }) {
       if (inv < 1 / MAX_RANGE_M) continue;
       const d = 1 / inv, up = heightM - d * g, out = (d * (x - w / 2)) / f;
       if (up < MIN_HEIGHT_M || up > MAX_HEIGHT_M) continue;
-      if (Math.abs(out) <= LANE_HALF_M) lane.push(d);
+      if (Math.abs(out) <= LANE_HALF_M) { lane.push(d); laneOut.push([d, out]); }
       else if (Math.abs(out) <= SIDE_M) side[out < 0 ? "left" : "right"].push(d);
     }
   }
   const nearest = (list) => (list.length / counted < MIN_AREA ? Infinity : quantile(list, 0.2));
   const d = nearest(lane);
-  return { ok: true, r2: fit.r2, ahead: d === Infinity ? null : { d, area: lane.length / counted }, left: nearest(side.left), right: nearest(side.right) };
+  // Where the nearest part of it sits across the lane (metres, - = left): step away from that side.
+  const front = laneOut.filter(([pd]) => pd <= d + 0.5).map(([, o]) => o);
+  const offset = front.length ? quantile(front, 0.5) : 0;
+  return { ok: true, r2: fit.r2, ahead: d === Infinity ? null : { d, area: lane.length / counted, offset },
+           left: nearest(side.left), right: nearest(side.right) };
 }
 
 function line(rows) {
@@ -71,12 +76,15 @@ function line(rows) {
 }
 
 const BOTH_BLOCKED_M = 1.2;          // something this close on both sides: no side to step to
-const ROOM_DIFF_M = 0.5;             // the depth check must see this much more room on one side to pick it
+const ROOM_DIFF_M = 0.3;             // the depth check must see this much more room on one side to pick it
+const BOTH_CLEAR_M = 1.5;            // this much room on both sides: either way is safe, take the roomier one
+const OFFSET_M = 0.1;                // an obstacle this far off the lane's middle is passed on its far side
 const OFF_CENTRE = 0.05;             // share of the picture width the thing's centre must be off the middle
 
 /**
  * Which way to step around `thing` (a track: { cx: 0..1 across the picture }).
- * obstacle: the depth check's { left, right } metres to the nearest thing on each side, or null when it has no answer.
+ * obstacle: the depth check's { left, right, offset } (metres to the nearest thing each side; offset = where the
+ *   obstacle sits across the lane, - = left), or null when it has no answer.
  * tracks: named things in view ({ zone: "left" | "ahead" | "right", area }).
  * Returns { side: "left" | "right" | "", why }. "" means it isn't known: no guess, a wrong side walks them into it.
  */
@@ -88,9 +96,12 @@ export function chooseSide(obstacle, tracks, thing) {
   }
   // Go round the far side of the thing itself: a chair left of centre is passed on its right.
   const off = (thing?.cx ?? 0.5) - 0.5;
-  if (Math.abs(off) > OFF_CENTRE) return { side: off < 0 ? "right" : "left", why: "away from it" };
+  if (thing?.kind !== "obstacle" && Math.abs(off) > OFF_CENTRE) return { side: off < 0 ? "right" : "left", why: "away from it" };
+  // An unnamed obstacle: the depth check knows where it sits in the lane (2026-12-12: "no side known" for every one).
+  if (o && Number.isFinite(o.offset) && Math.abs(o.offset) > OFFSET_M) return { side: o.offset < 0 ? "right" : "left", why: "away from it" };
   const busy = (side) => tracks.filter((t) => t.zone === side).reduce((n, t) => n + t.area, 0);
   const l = busy("left"), r = busy("right");
   if (l !== r) return { side: l < r ? "left" : "right", why: "fewer things that side" };
+  if (o && Math.min(o.left, o.right) >= BOTH_CLEAR_M) return { side: o.left >= o.right ? "left" : "right", why: "room both sides" };
   return { side: "", why: "no side known" };
 }

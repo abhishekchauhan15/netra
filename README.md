@@ -144,7 +144,7 @@ cd backend && uv run uvicorn app.main:app --host 127.0.0.1 --port 8040
 ```
 
 Open http://localhost:8040 in Chrome (the landing page; the app is at `/app`). On a laptop, `localhost` is enough
-for camera and mic. **On a phone the page must be HTTPS**, e.g. `cloudflared tunnel --url http://localhost:8040`.
+for camera and mic. **On a phone the page must be HTTPS**, e.g. `ngrok http 8040` (what `start.command` uses).
 
 ## Tests
 

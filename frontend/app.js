@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const els = {
   start: $("start"), app: $("app"), stage: $("stage"), video: $("video"), uploaded: $("uploaded"),
   noCamera: $("noCamera"), ring: $("ring"), stateLabel: $("stateLabel"), caption: $("caption"),
-  modeGuide: $("modeGuide"), boxes: $("boxes"), guideBadgeName: $("guideBadgeName"),
+  modeGuide: $("modeGuide"), modeWalkBtn: $("modeWalkBtn"), modeGuideBtn: $("modeGuideBtn"), boxes: $("boxes"), guideBadgeName: $("guideBadgeName"),
   guideBadge: $("guideBadge"), guideInfo: $("guideInfo"), curtain: $("curtain"), curtainOverlay: $("curtainOverlay"),
   pillVision: $("pillVision"), pillSpeech: $("pillSpeech"), pillTiming: $("pillTiming"),
   details: $("details"), log: $("log"), typeForm: $("typeForm"), typeText: $("typeText"),
@@ -43,7 +43,8 @@ const MAX_REFRAME_RETRIES = 2;
 
 const state = {
   serverSpeech: false,     // Sarvam STT/TTS available on the server
-  mode: "off",             // off (before the first tap, or demo) | guide | paused
+  mode: "off",             // off (before the first tap, or demo) | walk | guide | paused (see setMode)
+  lastActive: "walk",      // walk or guide: what "start" (guide_on), Resume and a camera that came back return to
   tapped: false,           // the user tapped to talk, so this question needs no "Netra" even while paused
   micError: "",            // why the microphone can't be used ("" = it works)
   serverVoice: false,      // the server makes the speech (needed on iPhone, see speak())
@@ -62,6 +63,7 @@ const state = {
   uploadedImage: null,     // HTMLImageElement used instead of the live camera
   busy: false,
   cameraFacing: "environment", // set from the real camera in showCamera()
+  voice: false,            // the server streams the conversation over /ws/voice (voice.js)
 };
 
 // ---------------------------------------------------------------- earcons + haptics
@@ -120,13 +122,15 @@ function thinking(on) {
 
 // ---------------------------------------------------------------- UI state
 const LABELS = {
-  idle: "Starting…", armed: "Guiding · just ask, or tap", listening: "Listening…",
+  idle: "Starting…", armed: "Walk mode · just ask, or tap", listening: "Listening…",
   thinking: "Looking…", speaking: "Speaking · tap to stop", error: "Tap to try again",
 };
 function setPhase(p) {
   state.phase = p;
   els.ring.dataset.state = p;
-  els.stateLabel.textContent = p === "armed" && state.mode === "paused" ? "Paused · say “start guiding”" : LABELS[p];
+  els.stateLabel.textContent = p !== "armed" ? LABELS[p] : state.mode === "paused" ? "Paused · say “start”"
+    : state.mode === "guide" ? "Guide mode · just ask, or tap"
+    : state.mode === "walk" && state.activity === "shop" ? "Shopping · just ask, or tap" : LABELS[p];
   thinking(p === "thinking");
 }
 function caption(text) { els.caption.textContent = text; }
@@ -167,9 +171,22 @@ async function fetchClip(text, lang) {
   return clip;
 }
 /** Say `text`; `b64` is a ready-made clip if the server already sent one. Resolves true when it ends, false if it was cut off. */
-function speak(text, lang = els.lang.value, b64 = null) {
+// timing: for answers, { spokeEndAt, sentAt, repliedAt, server } from ask(); logged with the moment the audio starts.
+function speak(text, lang = els.lang.value, b64 = null, timing = null) {
   silence();
-  if (!b64) reportMedia("said", { text: text.slice(0, 200) });   // answers (b64) are logged by the server itself
+  const askedAt = performance.now(), cached = !b64 && clips.has(lang + "|" + text);
+  let started = false;
+  // Time-sensitive: how long from "say this" (or from the end of their question) until they hear it.
+  const startedNow = (voice) => {
+    started = true;
+    const now = performance.now(), ms = (t) => (t ? Math.round(now - t) : undefined);
+    if (timing) {
+      reportMedia("answer timing", { voice, spoke_end_to_audio_ms: ms(timing.spokeEndAt), send_to_audio_ms: ms(timing.sentAt),
+        reply_to_audio_ms: ms(timing.repliedAt), round_trip_ms: Math.round(timing.repliedAt - timing.sentAt),
+        server_ms: timing.server?.total_ms, network_ms: timing.server?.total_ms != null ? Math.round(timing.repliedAt - timing.sentAt - timing.server.total_ms) : undefined,
+        server: timing.server });
+    } else reportMedia("said", { text: text.slice(0, 200), voice, wait_ms: ms(askedAt), cached });
+  };
   return new Promise((resolve) => {
     let ended = false, source = null, guard = 0;
     selfSound.talking++;
@@ -182,6 +199,7 @@ function speak(text, lang = els.lang.value, b64 = null) {
       if (state.browserVoice) { state.browserVoice = false; speechSynthesis.cancel(); }
       selfSound.talking = Math.max(0, selfSound.talking - 1);
       selfQuietFor(0);
+      if (!started && !timing) reportMedia("not said", { text: text.slice(0, 200), wait_ms: Math.round(performance.now() - askedAt), cached });
       resolve(!!whole);
     };
     const cut = () => end(false), done = () => end(true);
@@ -198,6 +216,7 @@ function speak(text, lang = els.lang.value, b64 = null) {
       guard = setTimeout(done, 2500 + text.length * 90);
       u.onend = u.onerror = done;
       speechSynthesis.speak(u);
+      startedNow("browser");
     };
     if (!b64 && !state.serverVoice) return withBrowser();
     (b64 ? decodeClip(b64) : fetchClip(text, lang)).then((clip) => {
@@ -209,6 +228,7 @@ function speak(text, lang = els.lang.value, b64 = null) {
       source.onended = done;
       guard = setTimeout(done, clip.duration * 1000 + 1500); // an interrupted iPhone never fires onended
       source.start();
+      startedNow(cached ? "server (preloaded)" : "server");
     }).catch((e) => {
       console.warn("Netra's server voice failed, using the browser voice", e);
       reportMedia("server voice failed", { why: String(e).slice(0, 200) });
@@ -226,10 +246,10 @@ async function preloadWarnings(lang) {
 function wakeAudio() {
   if (earCtx && earCtx.state !== "running") earCtx.resume().catch((e) => console.warn("Netra couldn't resume audio", e));
 }
-async function say(text, lang, mp3) {
+async function say(text, lang, mp3, timing = null) {
   setPhase("speaking");
   caption(text);
-  await speak(text, lang, mp3);
+  await speak(text, lang, mp3, timing);
   if (state.phase === "speaking") setPhase(restPhase());
 }
 /** Cut off whatever Netra is saying, in either voice. */
@@ -296,7 +316,7 @@ function cameraBack() {
   wakeAudio();
   els.video.play().catch((e) => console.warn("Netra camera preview didn't resume", e));
   // Not with the browser voice: on iPhone that voice may be what cut the camera, so this would loop.
-  if (state.cameraLost && state.mode === "paused" && state.serverVoice) { state.cameraLost = false; setMode("guide"); }
+  if (state.cameraLost && state.mode === "paused" && state.serverVoice) { state.cameraLost = false; setMode(state.lastActive, { hello: "walkAgain" }); }
 }
 /** Send camera/mic state and what Netra said by itself (no pictures or sound) to the server log: a phone's own console can't be read. */
 function reportMedia(event, extra = {}) {
@@ -347,6 +367,7 @@ async function connectMic(stream) {
 
 function onAudio(input) {
   const frame = new Float32Array(input);
+  if (window.NetraVoice?.connected()) { window.NetraVoice.feed(frame, state.audioCtx.sampleRate, selfIsLoud()); return; } // the server hears live
   let sum = 0;
   for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
   const rms = Math.sqrt(sum / frame.length);
@@ -396,7 +417,7 @@ function endUtterance() {
   const wav = encodeWav(vad.chunks, state.audioCtx.sampleRate, 16000);
   vad.chunks = [];
   if (state.tapped) ear.done();
-  ask({ audio: wav, requireWake: needsWake(), tapped: state.tapped });
+  ask({ audio: wav, requireWake: needsWake(), tapped: state.tapped, spokeEndAt: performance.now() - vad.silentMs });
 }
 
 function encodeWav(chunks, inRate, outRate) {
@@ -483,7 +504,7 @@ function showDemo(speak) {
     : "This is a demo of Netra. Its speech and vision models aren't connected on this link. Watch the demo video on screen to see it answer.", "en-IN");
 }
 
-async function ask({ audio = null, text = "", language = "", requireWake = false, tapped = false, retry = 0, skipCommands = false, place = null }) {
+async function ask({ audio = null, text = "", language = "", requireWake = false, tapped = false, retry = 0, skipCommands = false, place = null, spokeEndAt = 0 }) {
   if (state.demo) return showDemo(false);
   if (state.busy) return;
   state.busy = true;
@@ -509,6 +530,7 @@ async function ask({ audio = null, text = "", language = "", requireWake = false
   form.append("want_audio", "true");
 
   let res, body;
+  const sentAt = performance.now();
   try {
     res = await fetch("/api/ask", { method: "POST", body: form });
   } catch (e) {
@@ -519,13 +541,24 @@ async function ask({ audio = null, text = "", language = "", requireWake = false
   try { body = await res.json(); }
   catch (e) {
     // The server answered, but not with an answer (it crashed): don't blame the user's internet.
+    // 504 / 524: the Cloudflare tunnel gave up waiting and sent its own HTML page instead of Netra's message.
     console.error("Netra's server sent no answer (HTTP " + res.status + ")", e);
     state.busy = false;
-    return sayError("Netra's server had a problem with that question. Please ask again.");
+    return sayError(res.status === 504 || res.status === 524 ? "Netra took too long to answer. Please ask again."
+      : "Netra's server had a problem with that question. Please ask again.");
   }
+  const repliedAt = performance.now();
   state.busy = false;
   if (!res.ok) return sayError(body?.error?.message || `Netra's server failed (HTTP ${res.status}). Try again.`);
+  return handleAnswer(body, { timing: { spokeEndAt, sentAt, repliedAt, server: body.timings }, retry, tapped, requireWake });
+}
 
+/**
+ * Act on an answer from the server, whichever way it came: the /api/ask reply, or an "answer" message on the voice
+ * socket (voice.js). `spoken`: the server is already playing the reply's voice over the socket, so don't fetch it here.
+ */
+async function handleAnswer(body, { timing = null, spoken = false, retry = 0, tapped = false, requireWake = false } = {}) {
+  const viaVoice = timing === null;
   if (body.heard_language) state.lastLang = body.heard_language;
   if (body.command) {
     logLine("u", body.transcript, body.heard_language || "");
@@ -533,13 +566,24 @@ async function ask({ audio = null, text = "", language = "", requireWake = false
     setPhase(restPhase());
     if (body.command === "need_location") {
       setPhase("thinking");
-      return ask({ text: body.transcript, language: body.heard_language, skipCommands: true, retry: 1, place: await whereAmI(body.precise) });
+      const place = await whereAmI(body.precise);
+      if (viaVoice && window.NetraVoice?.connected()) {
+        // Same question again, now with the location, through the socket it came from.
+        window.NetraVoice.send({ type: "ask", text: body.transcript, language: body.heard_language, skip_commands: true,
+          image: grabFrame(1568), thumb: grabFrame(200), ...(place.denied ? { location_denied: true } : { lat: place.lat, lon: place.lon }) });
+        return;
+      }
+      return ask({ text: body.transcript, language: body.heard_language, skipCommands: true, retry: 1, place });
     }
     if (body.command === "emergency") return emergency();
     if (body.command.startsWith("trip_")) return tripCommand(body.command);
-    if (body.command.startsWith("mode_")) return setActivity(body.command.slice(5), true);
+    // "guide me" -> guide mode; "walk me through the road", "done shopping" -> walk mode (and the walking activity);
+    // "let's do some shopping" -> walk mode, shelves. Paused: they turn Netra back on in that mode. Always a short line,
+    // even when nothing changed, so speaking never gets silence back.
+    if (body.command === "mode_guide") return setMode("guide", { announce: true, hello: resumeHello() });
+    if (body.command === "mode_walk" || body.command === "mode_shop") return setActivity(body.command.slice(5), { announce: true, enterWalk: true });
     if (body.command === "scene_query") return answerSceneQuestion(body);
-    if (body.command === "guide_on") setMode("guide");
+    if (body.command === "guide_on") setMode(state.lastActive, { announce: true, hello: resumeHello() });   // "start" while paused
     else if (body.command === "guide_off") setMode("paused", { announce: true });
     return;
   }
@@ -560,11 +604,13 @@ async function ask({ audio = null, text = "", language = "", requireWake = false
   if (act?.type === "call") waitForTap("Calling " + act.name, "tel:" + act.phone);
   if (act?.type === "whatsapp") waitForTap("WhatsApp to " + act.name, whatsappUrl(act.phone, act.text));
   if (act?.type === "route_offer") state.offer = { ...act, until: performance.now() + OFFER_MS };
+  if (body.switch_mode) switchModeQuietly(body.switch_mode);
   if (body.remembered || body.forgotten || ["note", "contact", "event", "save_place", "emergency_contact"].includes(act?.type)) { ear.saved(); loadMemory(); }
   else if (body.memory_match) highlightMemory(body.memory_match);
   if (body.tts_error) console.warn("Server voice failed, using browser voice:", body.tts_error);
 
-  await say(body.reply, body.reply_language, body.audio_mp3_b64);
+  if (spoken) caption(body.reply);   // voice.js plays the audio and manages the phase
+  else await say(body.reply, body.reply_language, body.audio_mp3_b64, timing);
 
   // "thoda left, thoda paas": after guiding, look again by itself so Ravi doesn't have to re-ask.
   if (body.status === "needs_reframe" && retry < MAX_REFRAME_RETRIES && state.phase !== "listening") {
@@ -686,7 +732,7 @@ function onTalkPress() {
       return;
     }
   }
-  if (state.cameraLost && state.mode === "paused") { silence(); setMode("guide"); return; } // "tap to try again"
+  if (state.cameraLost && state.mode === "paused") { silence(); setMode(state.lastActive, { hello: "walkAgain" }); return; } // "tap to try again"
   if (state.phase === "speaking") { stopSpeaking(); return; } // barge-in
   if (state.mode === "off" || state.busy || state.phase === "thinking") return;
   if (state.micError) { sayError(state.micError); return; }
@@ -697,14 +743,25 @@ function onTalkPress() {
     browserListen();
     return;
   }
+  if (window.NetraVoice?.connected()) { state.tapped = true; ear.listen(); window.NetraVoice.tap(); return; } // the server's VAD ends the turn
   if (vad.active) { state.tapped = true; endUtterance(); return; } // second tap = "I'm done"
   beginUtterance(true);
 }
 
 // ---------------------------------------------------------------- modes
-// Guide is the only mode (tap-to-talk and hands-free were removed on 2026-12-11; they're in git at 12d6d26).
-// guide: live walking guidance, and it listens for questions all the time.
-// paused: after "stop". Quiet, but still listening: "start guiding" resumes, and "Netra, …" or a tap asks.
+// (Tap-to-talk and hands-free were removed on 2026-12-11; they're in git at 12d6d26.) Listening is always on, in every mode:
+// Two modes since 2026-12-13 afternoon (the user's design). The detector and the obstacle depth run in both:
+// walk:   where it starts after the tap. Walking help: warnings with steering ("Chair ahead, 2 metres. Move a bit
+//         right."), the regular look ahead, route directions. Questions are answered too.
+// guide:  recognising things and the assistant (reading, remembering, finding places, lookups). No steering, look ahead
+//         or directions; only the safety "Stop" for something about to hit them (GUIDE_SAYS_STOP).
+// paused: after "stop" or the Pause button. Quiet, but still listening: "start" or Resume brings back the last mode;
+//         "guide me" / "walk me through the road" resume in that mode; "Netra, …" or a tap asks.
+// Switching: the Walk / Guide buttons, voice commands (mode_walk / mode_guide), or the server's model moving them along
+// with an answer (switch_mode: "take me to the nearest Apollo pharmacy" -> guide); a route "yes" -> walk.
+const GUIDE_SAYS_STOP = false;  // the user, 2026-12-13: guide mode says nothing about obstacles ("Stop, table ahead"),
+                                // only answers what they ask or show; detection and boxes still run. true: the danger "Stop".
+const running = (m = state.mode) => m === "walk" || m === "guide";   // the detector and depth run
 const restPhase = () => (state.mode === "off" ? "idle" : "armed");
 const listensAlways = () => state.mode !== "off";
 const needsWake = () => state.mode === "paused" && !state.tapped;
@@ -714,11 +771,14 @@ const langKey = () => {
 };
 const LOCAL = { kn: "kn-IN", hi: "hi-IN", en: "en-IN" };
 const PHRASE = {
-  guideOn: { en: "Guiding. I'll warn you about people and vehicles. Ask me anything, or say stop to pause.", hi: "गाइड चालू। मैं लोगों और गाड़ियों के बारे में बताती रहूँगी। कुछ भी पूछिए, या रोकने के लिए कहिए, बंद करो।", kn: "ಗೈಡ್ ಆನ್. ಜನ ಮತ್ತು ವಾಹನಗಳ ಬಗ್ಗೆ ಹೇಳ್ತಾ ಇರ್ತೀನಿ. ಏನು ಬೇಕಾದ್ರೂ ಕೇಳಿ, ನಿಲ್ಲಿಸಲು ನಿಲ್ಲಿಸು ಅನ್ನಿ." },
+  guideMode: { en: "Guide mode. Ask me anything.", hi: "गाइड मोड। कुछ भी पूछिए।", kn: "ಗೈಡ್ ಮೋಡ್. ಏನು ಬೇಕಾದರೂ ಕೇಳಿ." },
+  stillStop: { en: "I'll still say stop if something is in your way.", hi: "रास्ते में कुछ आया तो रुकने को ज़रूर कहूँगी।", kn: "ದಾರಿಯಲ್ಲಿ ಏನಾದರೂ ಅಡ್ಡ ಬಂದರೆ ನಿಲ್ಲಿ ಅಂತ ಹೇಳ್ತೀನಿ." },
+  guideAgain: { en: "Back on. Guide mode.", hi: "फिर से चालू। गाइड मोड।", kn: "ಮತ್ತೆ ಆನ್. ಗೈಡ್ ಮೋಡ್." },
   shopOn: { en: "Shopping mode. I'll tell you what's on the shelves around you. Ask me to find something, or to read a label or a price.", hi: "शॉपिंग मोड। आसपास की शेल्फ़ पर क्या है, बताती रहूँगी। कुछ ढूँढने या लेबल और दाम पढ़ने के लिए कहिए।", kn: "ಶಾಪಿಂಗ್ ಮೋಡ್. ಸುತ್ತಲಿನ ಶೆಲ್ಫ್‌ಗಳಲ್ಲಿ ಏನಿದೆ ಅಂತ ಹೇಳ್ತೀನಿ. ಏನಾದರೂ ಹುಡುಕಲು, ಲೇಬಲ್ ಅಥವಾ ಬೆಲೆ ಓದಲು ಹೇಳಿ." },
-  walkOn: { en: "Walking mode. I'll warn you about what's in the way.", hi: "वॉकिंग मोड। रास्ते में जो भी हो, बताती रहूँगी।", kn: "ನಡಿಗೆ ಮೋಡ್. ದಾರಿಯಲ್ಲಿ ಏನಿದ್ದರೂ ಹೇಳ್ತೀನಿ." },
-  guideAgain: { en: "Guiding again.", hi: "गाइड फिर चालू।", kn: "ಗೈಡ್ ಮತ್ತೆ ಆನ್." },
-  guideOff: { en: "Guidance paused. Say start guiding to continue.", hi: "गाइड रुका है। फिर शुरू करने के लिए कहिए, शुरू करो।", kn: "ಗೈಡ್ ನಿಂತಿದೆ. ಮತ್ತೆ ಶುರು ಮಾಡಲು ಶುರು ಮಾಡು ಅನ್ನಿ." },
+  walkOn: { en: "Walk mode. I'll tell you which way to go.", hi: "वॉक मोड। बताती रहूँगी किस तरफ़ चलना है।", kn: "ವಾಕ್ ಮೋಡ್. ಯಾವ ಕಡೆ ಹೋಗಬೇಕು ಅಂತ ಹೇಳ್ತೀನಿ." },
+  walkAgain: { en: "Back on. I'm watching the path.", hi: "फिर से चालू। रास्ते पर नज़र रख रही हूँ।", kn: "ಮತ್ತೆ ಆನ್. ದಾರಿ ಮೇಲೆ ಗಮನ ಇಟ್ಟಿದ್ದೀನಿ." },
+  walkBack: { en: "Okay, I'm watching the path.", hi: "ठीक है, रास्ते पर नज़र रख रही हूँ।", kn: "ಸರಿ, ದಾರಿ ಮೇಲೆ ಗಮನ ಇಟ್ಟಿದ್ದೀನಿ." },
+  guideOff: { en: "Paused. Say start to continue.", hi: "रुकी हूँ। फिर शुरू करने के लिए कहिए, शुरू करो।", kn: "ನಿಲ್ಲಿಸಿದ್ದೀನಿ. ಮತ್ತೆ ಶುರು ಮಾಡಲು ಶುರು ಮಾಡು ಅನ್ನಿ." },
   noCamera: { en: "Stop walking. I can't see, the camera isn't working. Tap the screen to try again.", hi: "रुकिए। मुझे कुछ नहीं दिख रहा, कैमरा काम नहीं कर रहा। फिर कोशिश करने के लिए स्क्रीन छूइए।", kn: "ನಿಲ್ಲಿ. ನನಗೆ ಏನೂ ಕಾಣುತ್ತಿಲ್ಲ, ಕ್ಯಾಮೆರಾ ಕೆಲಸ ಮಾಡ್ತಿಲ್ಲ. ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಲು ಸ್ಕ್ರೀನ್ ಮುಟ್ಟಿ." },
   webcam: { en: "This camera faces you, so I can only see what's behind you. For walking, use the phone's back camera.", hi: "यह कैमरा आपकी तरफ़ है, इसलिए मुझे सिर्फ़ आपके पीछे का दिखता है। चलने के लिए फ़ोन का पीछे वाला कैमरा इस्तेमाल कीजिए।", kn: "ಈ ಕ್ಯಾಮೆರಾ ನಿಮ್ಮ ಕಡೆ ಇದೆ, ಹಾಗಾಗಿ ನಿಮ್ಮ ಹಿಂದೆ ಇರುವುದು ಮಾತ್ರ ಕಾಣುತ್ತೆ. ನಡೆಯಲು ಫೋನಿನ ಹಿಂದಿನ ಕ್ಯಾಮೆರಾ ಬಳಸಿ." },
   depthOn: { en: "Obstacle warning is on.", hi: "रुकावट की चेतावनी चालू है।", kn: "ಅಡ್ಡಿ ಎಚ್ಚರಿಕೆ ಆನ್ ಆಗಿದೆ." },
@@ -726,39 +786,98 @@ const PHRASE = {
   tripGo: { en: "Okay. Finding where you are. Directions can be ten metres off, so trust your cane.", hi: "ठीक है। देख रही हूँ आप कहाँ हैं। रास्ता दस मीटर इधर-उधर हो सकता है, छड़ी पर भरोसा रखिए।", kn: "ಸರಿ. ನೀವು ಎಲ್ಲಿದ್ದೀರಿ ನೋಡ್ತಿದ್ದೀನಿ. ದಾರಿ ಹತ್ತು ಮೀಟರ್ ಆಚೀಚೆ ಇರಬಹುದು, ಕೋಲನ್ನು ನಂಬಿ." },
   tripAgain: { en: "Okay. Say the name again, slowly, with the area or a landmark.", hi: "ठीक है। नाम फिर से धीरे से कहिए, इलाके या पास की जगह के साथ।", kn: "ಸರಿ. ಹೆಸರು ನಿಧಾನವಾಗಿ ಮತ್ತೆ ಹೇಳಿ, ಏರಿಯಾ ಅಥವಾ ಹತ್ತಿರದ ಜಾಗದ ಜೊತೆ." },
   tripNo: { en: "Okay, cancelled.", hi: "ठीक है, रद्द किया।", kn: "ಸರಿ, ರದ್ದು ಮಾಡಿದೆ." },
-  tripStop: { en: "Directions stopped. I'm still guiding you.", hi: "रास्ता बताना बंद किया। गाइड चालू है।", kn: "ದಾರಿ ಹೇಳೋದು ನಿಲ್ಲಿಸಿದೆ. ಗೈಡ್ ಆನ್ ಇದೆ." },
+  tripStop: { en: "Directions stopped. I'm still watching the path.", hi: "रास्ता बताना बंद किया। रास्ते पर नज़र अब भी है।", kn: "ದಾರಿ ಹೇಳೋದು ನಿಲ್ಲಿಸಿದೆ. ದಾರಿ ಮೇಲೆ ಗಮನ ಇನ್ನೂ ಇದೆ." },
   tripLate: { en: "That offer has ended. Tell me again where you want to go.", hi: "फिर से बताइए, कहाँ जाना है।", kn: "ಎಲ್ಲಿಗೆ ಹೋಗಬೇಕು ಅಂತ ಮತ್ತೆ ಹೇಳಿ." },
   reroute: { en: "You're off the route. Finding a new one.", hi: "आप रास्ते से हट गए हैं। नया रास्ता देख रही हूँ।", kn: "ನೀವು ದಾರಿಯಿಂದ ಬೇರೆ ಕಡೆ ಇದ್ದೀರಿ. ಹೊಸ ದಾರಿ ಹುಡುಕ್ತಿದ್ದೀನಿ." },
   rerouteFail: { en: "I couldn't get a new route. I'll try again in half a minute.", hi: "नया रास्ता नहीं मिला। आधे मिनट में फिर कोशिश करूँगी।", kn: "ಹೊಸ ದಾರಿ ಸಿಗಲಿಲ್ಲ. ಅರ್ಧ ನಿಮಿಷದಲ್ಲಿ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸ್ತೀನಿ." },
   noGps: { en: "I lost your location, so I can't give directions. Allow location for this page.", hi: "आपकी लोकेशन नहीं मिल रही, इसलिए रास्ता नहीं बता सकती। इस पेज को लोकेशन की अनुमति दीजिए।", kn: "ನಿಮ್ಮ ಲೊಕೇಶನ್ ಸಿಗ್ತಿಲ್ಲ, ಹಾಗಾಗಿ ದಾರಿ ಹೇಳೋಕೆ ಆಗಲ್ಲ. ಈ ಪುಟಕ್ಕೆ ಲೊಕೇಶನ್ ಅನುಮತಿ ಕೊಡಿ." },
   offline: { en: "No internet. I can still warn you about things ahead, but I can't answer questions.", hi: "इंटरनेट नहीं है। सामने की चीज़ों के बारे में बताती रहूँगी, पर सवालों के जवाब नहीं दे पाऊँगी।", kn: "ಇಂಟರ್ನೆಟ್ ಇಲ್ಲ. ಮುಂದೆ ಇರೋದರ ಬಗ್ಗೆ ಹೇಳ್ತೀನಿ, ಆದರೆ ಪ್ರಶ್ನೆಗೆ ಉತ್ತರ ಕೊಡೋಕೆ ಆಗಲ್ಲ." },
   online: { en: "The internet is back.", hi: "इंटरनेट वापस आ गया।", kn: "ಇಂಟರ್ನೆಟ್ ವಾಪಸ್ ಬಂತು." },
-  loading: { en: "Starting the guide, one moment.", hi: "गाइड शुरू हो रहा है, एक पल।", kn: "ಗೈಡ್ ಶುರುವಾಗ್ತಿದೆ, ಒಂದು ಕ್ಷಣ." },
+  loading: { en: "Starting, one moment.", hi: "शुरू कर रही हूँ, एक पल।", kn: "ಶುರು ಮಾಡ್ತಿದ್ದೀನಿ, ಒಂದು ಕ್ಷಣ." },
 };
-const phrase = (k) => PHRASE[k][langKey()];
+const phrase = (k) => (k === "guideMode" && GUIDE_SAYS_STOP ? PHRASE.guideMode[langKey()] + " " + PHRASE.stillStop[langKey()] : PHRASE[k][langKey()]);
+// Turning back on after a pause: the short "Back on." once the full welcome has been said.
+const resumeHello = () => (state.welcomed ? "walkAgain" : "walkOn");
+/** What it says once the models run: the mode's welcome, or only "Back on." when it comes back after a pause. */
+const helloLine = (key) => state.mode === "guide" ? phrase(key === "walkAgain" ? "guideAgain" : "guideMode")
+  : phrase(key === "walkAgain" ? "walkAgain" : state.activity === "shop" ? "shopOn" : "walkOn");
 
-/** "guide" starts or resumes guidance, "paused" stops it but keeps listening. */
-function setMode(mode, { announce = false } = {}) {
-  const wasGuide = state.mode === "guide";
-  if (mode === "guide" && wasGuide) return;
+/** Switch modes (see the top of this section). announce: say the new mode, or that it already is (a voice command or
+ * a button). hello: what it says once its models start from paused ("walkOn", or "walkAgain" when it only comes back). */
+function setMode(mode, { announce = false, hello = "walkOn" } = {}) {
+  const was = state.mode;
+  if (mode === was) {
+    if (announce) sayMode(mode === "guide" ? "guideMode" : mode === "walk" ? "walkBack" : "guideOff");   // never silence
+    return;
+  }
   state.mode = mode;
-  els.modeGuide.textContent = mode === "guide" ? "Pause guide" : "Start guiding";
+  if (running(mode)) state.lastActive = mode;
+  showMode();
+  if (running(was) && running(mode)) {
+    // Walk <-> guide: the detector and depth keep running; only what is said changes. No phase reset: an answer that
+    // moved them here (switch_mode) may be playing right now.
+    if (mode === "walk") window.NetraGuide?.lookSoon();   // the next walking tip soon, not in 15 seconds
+    else soon.splice(0).forEach((item) => { if (!item.trip) soon.push(item); });   // no directions in guide mode
+    if (announce) { state.welcomed = true; sayMode(mode === "walk" ? "walkOn" : "guideMode"); }
+    voiceState();
+    return;
+  }
   vad.active = false;
   setPhase("armed");
-  if (wasGuide) stopGuide(announce);
+  if (running(was)) stopGuide();
   if (!state.serverSpeech) browserListen();
-  if (mode === "guide") startGuide();
+  if (running(mode)) startGuide(hello);
+  else if (mode === "paused" && announce) sayMode("guideOff");
+  voiceState();
+}
+/** The server's model moved them along with an answer ("take me to the nearest Apollo pharmacy" -> guide, ...): no
+ * extra line, the answer itself is said. A paused Netra stays paused. */
+function switchModeQuietly(mode) {
+  if (!running(mode) || !running() || mode === state.mode) return;
+  logLine("a", mode === "walk" ? "Walk mode" : "Guide mode", "mode (from the answer)");
+  setMode(mode);
+}
+function sayMode(key) {
+  const text = phrase(key);
+  logLine("a", text, "mode");
+  caption(text);
+  return speak(text, LOCAL[langKey()]);
+}
+/** The Walk / Guide buttons light up the current mode; Pause / Resume and the badge say whether Netra is on. */
+function showMode() {
+  const m = state.mode, on = running(m);
+  els.modeGuide.textContent = on ? "Pause" : m === "paused" ? "Resume" : "Starting…";
+  els.modeGuide.setAttribute("aria-label", on ? "Pause Netra: stop warnings and talking until you resume"
+    : m === "paused" ? `Resume Netra in ${state.lastActive} mode` : "Netra is starting");
+  els.modeGuide.dataset.mode = m;
+  for (const [btn, which] of [[els.modeWalkBtn, "walk"], [els.modeGuideBtn, "guide"]]) {
+    btn.classList.toggle("on", m === which);
+    btn.setAttribute("aria-pressed", String(m === which));
+    btn.disabled = m === "off";
+  }
+  els.guideBadge.hidden = !on;
+  els.guideBadge.dataset.mode = m;
+  els.guideBadgeName.textContent = m === "guide" ? "Guide mode" : state.activity === "shop" ? "Shopping" : "Walk mode";
+}
+/** Keep the voice socket (voice.js) in step with the mode: open while Netra listens, closed when off. */
+function voiceState() {
+  if (!window.NetraVoice) return;
+  if (!state.voice || !state.serverSpeech || state.mode === "off") return window.NetraVoice.disconnect();
+  window.NetraVoice.connect();
+  window.NetraVoice.send({ type: "state", mode: state.mode, activity: state.activity, camera_facing: state.uploadedImage ? "photo" : state.cameraFacing,
+    route_offered: isLive(state.offer) || isLive(state.pendingTap), navigating: !!state.trip });
 }
 
-// ---------------------------------------------------------------- guide mode
+// ---------------------------------------------------------------- walk mode (NetraGuide: guide.js runs the walking models)
 // The user is really talking to Netra: real speech has started, and it hasn't run on for so long that it must be
 // street noise (a question is a few seconds; a recording that keeps "speaking" past 6 s is traffic or chatter).
 const userSpeaking = () => vad.active && vad.speechAt > 0 && performance.now() - vad.speechAt < 6000;
-async function startGuide() {
+async function startGuide(helloKey = "walkOn") {
   const run = ++state.guideRun;
-  const current = () => state.mode === "guide" && state.guideRun === run;
+  const current = () => running() && state.guideRun === run;
   const fail = (msg, lang) => { setMode("paused"); return sayError(msg, lang); };
-  if (state.uploadedImage) return fail("Guiding needs the live camera. Choose Back to live camera first.");
+  // A photo instead of the camera: the walking models can't use it. Paused, a tap or "Netra, …" still asks about the photo.
+  if (state.uploadedImage) return fail("Warnings need the live camera, so Netra is paused. Choose Back to live camera, then Resume.");
   if (!window.NetraGuide) return fail("The guide couldn't load: the object detector didn't download. Check the internet and reload.");
   if (!cameraLive() || state.cameraLost) {
     await startMedia();
@@ -766,11 +885,11 @@ async function startGuide() {
     state.cameraLost = !cameraLive();
     if (state.cameraLost) return fail(phrase("noCamera"), LOCAL[langKey()]);
   }
-  els.guideBadge.hidden = false;
   els.guideInfo.textContent = "loading detector…";
   els.boxes.classList.toggle("mirror", state.cameraFacing === "user");
   // A laptop webcam faces the user: it sees them and the room behind them, not the way ahead.
-  const loadingSaid = state.welcomed ? null : speak(phrase(state.cameraFacing === "user" ? "webcam" : "loading"), LOCAL[langKey()]);
+  const loadingSaid = state.walkLoaded ? null : speak(phrase(state.cameraFacing === "user" ? "webcam" : "loading"), LOCAL[langKey()]);
+  state.walkLoaded = true;   // the first start downloads the models: say so once
   state.intro = true;   // no warnings or tips until the welcome has been said in full
   try {
     await window.NetraGuide.start({
@@ -789,11 +908,16 @@ async function startGuide() {
       ping,
       pitch: () => state.pitch,
       shopping: () => state.activity === "shop",
+      // guide mode: no steering, look ahead or "the way is clear"; only the danger "Stop" if GUIDE_SAYS_STOP
+      walking: () => state.mode === "walk",
+      dangerOnly: () => state.mode === "guide" && GUIDE_SAYS_STOP,
       holding: () => state.intro,
+      serverDetector: () => state.serverDetector,   // send pictures to the Mac's bigger detector
       report: reportMedia,   // to the server log: why a side was chosen, why the ground wasn't found
       onDepth: (what, info) => {
         reportMedia("obstacle warning " + what, { info: String(info).slice(0, 200) });
         if (what === state.depthSaid) return;   // say it once, not after every pause
+        if (what === "ready" && state.mode === "guide" && !GUIDE_SAYS_STOP) return;   // guide mode: no obstacle talk
         state.depthSaid = what;
         const text = phrase(what === "ready" ? "depthOn" : "depthOff");
         logLine(what === "ready" ? "a" : "e", text, "guide");
@@ -805,13 +929,14 @@ async function startGuide() {
   } catch (e) {
     console.error("Netra guide failed to start", e);
     state.intro = false;
-    if (current()) fail("The guide couldn't start the object detector. Check the internet, then say start guiding.");
+    if (current()) fail("Netra couldn't start the object detector, so it's paused. Check the internet, then say start.");
     return;
   }
   if (!current()) { state.intro = false; return; } // paused, or restarted, while loading
-  const hello = phrase(state.welcomed ? "guideAgain" : state.activity === "shop" ? "shopOn" : "guideOn");   // the full welcome only once, not after every camera hiccup
+  // the mode's welcome (what they're doing in walk mode), or only "Back on." when it came back after a pause
+  const hello = helloLine(helloKey);
   state.welcomed = true;
-  logLine("a", hello, "guide");
+  logLine("a", hello, "mode");
   preloadWarnings(langKey());
   await loadingSaid;   // "Starting the guide" ends first instead of being cut off
   if (current()) { caption(hello); await speak(hello, LOCAL[langKey()]); }
@@ -823,13 +948,12 @@ async function startGuide() {
   }, 500);
 }
 
-function stopGuide(announce) {
+/** Netra pauses: the walking models stop (setMode says the new mode). */
+function stopGuide() {
   state.intro = false;
   window.NetraGuide?.stop();
   clearInterval(state.guideStatusTimer);
-  els.guideBadge.hidden = true;
   caption(""); // don't leave an old walking instruction on screen
-  if (announce) { logLine("a", phrase("guideOff"), "guide"); speak(phrase("guideOff"), LOCAL[langKey()]); }
 }
 
 // Messages that can wait for a gap but shouldn't be lost (directions, "obstacle warning is on"). Old ones are dropped.
@@ -838,7 +962,8 @@ const soon = [];
 function saySoon(text, keepMs = SOON_MS, trip = false) { soon.push({ text, trip, until: performance.now() + keepMs }); flushSoon(); }
 function flushSoon() {
   while (soon.length && performance.now() > soon[0].until) soon.shift();
-  if (!soon.length || state.mode !== "guide" || selfSound.talking > 0 || state.busy || userSpeaking()) return;
+  // guide mode: no directions (they wait, and are dropped when old), but "obstacle warning is on" is still said
+  if (!soon.length || !(state.mode === "walk" || (state.mode === "guide" && !soon[0].trip)) || selfSound.talking > 0 || state.busy || userSpeaking()) return;
   const item = soon.shift();
   caption(item.text);
   // Cut off by a danger warning: "turn left" still matters after "Stop. Car ahead".
@@ -847,7 +972,7 @@ function flushSoon() {
 setInterval(flushSoon, 400);
 
 function guideSpeak(text, urgent) {
-  if (state.mode !== "guide") return;
+  if (!running()) return;   // guide mode only gets the danger "Stop" from guide.js (see dangerOnly)
   if (!urgent && (userSpeaking() || state.busy)) return; // don't talk over the user's question
   if (urgent && selfSound.talking > 0) silence();
   else if (selfSound.talking > 0) return; // never talk over a sentence that's still playing
@@ -855,7 +980,7 @@ function guideSpeak(text, urgent) {
   speak(text, LOCAL[langKey()]);
 }
 
-// "What's on my left?" in guide mode: answer at once from the live detector; if it sees nothing there, say so
+// "What's on my left?" in walk mode: answer at once from the live detector; if it sees nothing there, say so
 // and let the vision model look at the picture (shops, walls, signs the detector doesn't know).
 async function answerSceneQuestion(body) {
   const lang = langKey();
@@ -916,16 +1041,21 @@ async function guideScene(objects) {
 }
 
 // ---------------------------------------------------------------- modes (what they're doing)
-/** "walk" or "shop". Obstacle and people warnings stay on in both; what the regular look ahead talks about changes. */
-function setActivity(activity, announce = false) {
+/** "walk" or "shop": what the regular look ahead talks about (obstacle and people warnings stay on in both).
+ * enterWalk: "let's do some shopping" / "done shopping" while paused also turns Netra on, whose welcome then says which
+ * one it is. announce while on: "Shopping mode. …" or "Okay, I'm watching the path.", even if nothing changed. */
+function setActivity(activity, { announce = false, enterWalk = false } = {}) {
   const changed = state.activity !== activity;
+  const fromGuide = enterWalk && state.mode === "guide";
   state.activity = localStorage.netraActivity = activity;
-  els.guideBadgeName.textContent = activity === "shop" ? "Shopping" : "Guide";
-  if (state.mode !== "guide") setMode("guide");   // "let's do some shopping" while paused means: start
+  if (enterWalk && !running()) return setMode("walk", { hello: activity === "walk" ? resumeHello() : "walkOn" });
+  if (fromGuide) setMode("walk");   // shopping, or walking again, happens in walk mode: its line follows below
+  showMode();
+  voiceState();
   window.NetraGuide?.lookSoon();   // describe the new place now, not in 15 seconds
   if (!announce) return;
-  const text = phrase(activity === "shop" ? "shopOn" : "walkOn");
-  logLine("a", text, changed ? "mode" : "mode (already on)");
+  const text = phrase(activity === "shop" ? "shopOn" : fromGuide ? "walkOn" : "walkBack");
+  logLine("a", text, changed || fromGuide ? "mode" : "mode (already on)");
   return say(text, LOCAL[langKey()]);
 }
 
@@ -953,7 +1083,7 @@ function startTrip() {
   }, { enableHighAccuracy: true, maximumAge: 1000 });
   logLine("a", "Directions to " + name, "started");
   setActivity("walk");
-  if (state.mode !== "guide") setMode("guide");   // walking by map without obstacle warnings would be worse than no map
+  setMode("walk");   // walking by map without obstacle warnings would be worse than no map
   saySoon(phrase("tripGo"), 15000);
 }
 function endTrip() {
@@ -963,7 +1093,7 @@ function endTrip() {
   for (let i = soon.length - 1; i >= 0; i--) if (soon[i].trip) soon.splice(i, 1);
 }
 async function onFix(trip, { coords: c }) {
-  if (state.trip !== trip || trip.rerouting || state.mode !== "guide") return;   // paused: no directions either
+  if (state.trip !== trip || trip.rerouting || state.mode !== "walk") return;   // paused: no directions either
   const { say: text, event } = trip.nav.update({ lat: c.latitude, lon: c.longitude, acc: c.accuracy, heading: state.heading, t: performance.now() }, langKey());
   if (text) {
     // Only the newest direction counts; an older one still waiting is out of date.
@@ -1089,6 +1219,8 @@ async function boot() {
   if (state.locked && !localStorage.netraCode) askForCode();
   state.serverSpeech = health.stt !== "browser"; // server does speech-to-text (Sarvam or Deepgram)
   state.serverVoice = health.tts !== "browser";
+  state.serverDetector = health.detector !== undefined && health.detector !== "off";   // the Mac's detector (guide mode)
+  state.voice = !!health.voice;   // the streaming conversation (/ws/voice, see voice.js); otherwise one request per question
   els.pillVision.textContent = health.vision ? "vision: " + health.model : "vision: NO KEY";
   els.pillVision.className = "pill " + (health.vision ? "ok" : "bad");
   els.pillSpeech.textContent = "hear: " + (state.serverSpeech ? health.stt : "browser (" + els.lang.value + ")") +
@@ -1097,14 +1229,14 @@ async function boot() {
 
   await startMedia();
   if (state.micError) await sayError(state.micError); // guidance still works without a microphone, so carry on
-  setActivity(state.activity);
+  setActivity(state.activity);   // remembered from last time; only walk mode uses it
   loadMemory();
   setInterval(checkReminders, 5000);
   keepAwake();
   watchConnection();
   tellArea();
   ear.saved();
-  setMode("guide"); // the one required tap is done: start guiding straight away
+  setMode("walk"); // the one required tap is done: walk mode (warnings with steering, look ahead, questions)
 }
 
 els.start.addEventListener("click", boot, { once: true });
@@ -1113,10 +1245,18 @@ els.stage.addEventListener("click", onTalkPress);
 document.addEventListener("keydown", (e) => {
   if (e.code === "Space" && !els.app.hidden && document.activeElement?.tagName !== "INPUT") { e.preventDefault(); onTalkPress(); }
 });
-els.modeGuide.onclick = () => {
+els.modeGuide.onclick = () => {   // Pause / Resume (the last mode)
   if (state.demo) return showDemo(false);
-  if (state.mode !== "off") setMode(state.mode === "guide" ? "paused" : "guide", { announce: true });
+  if (state.mode === "off") return;
+  setMode(state.mode === "paused" ? state.lastActive : "paused", { announce: true, hello: resumeHello() });
 };
+for (const [btn, which] of [[els.modeWalkBtn, "walk"], [els.modeGuideBtn, "guide"]]) {
+  btn.onclick = () => {   // Walk / Guide: switch to it, or resume in it when paused
+    if (state.demo) return showDemo(false);
+    if (state.mode === "off") return;
+    setMode(which, { announce: true, hello: resumeHello() });
+  };
+}
 
 // "Screen off": a black curtain like the wearable has no screen. Tap = talk, long-press = show again.
 let pressTimer;
@@ -1141,8 +1281,8 @@ els.photo.onchange = () => {
     state.uploadedImage = img;
     els.uploaded.src = img.src; els.uploaded.hidden = false; els.video.hidden = true;
     els.clearPhoto.hidden = false; els.noCamera.hidden = true;
-    if (state.mode === "guide") setMode("paused"); // guidance needs the live camera
-    caption("Guidance paused. Using your photo: ask about it.");
+    if (running()) setMode("paused"); // the detector and warnings need the live camera, in walk and guide mode
+    caption("Paused. Using your photo: ask about it.");
   };
   img.onerror = () => sayError("That file couldn't be opened as a picture. Try a JPEG or PNG.");
   img.src = URL.createObjectURL(f);
@@ -1150,8 +1290,7 @@ els.photo.onchange = () => {
 els.clearPhoto.onclick = () => {
   state.uploadedImage = null; els.uploaded.hidden = true; els.video.hidden = false; els.clearPhoto.hidden = true;
   els.photo.value = "";
-  caption("Back to the live camera.");
-  if (state.mode === "paused") setMode("guide");
+  caption("Back to the live camera.");   // the mode stays as it is
 };
 els.resetConvo.onclick = async () => {
   await fetch(`/api/session/${SESSION}/reset`, { method: "POST" });

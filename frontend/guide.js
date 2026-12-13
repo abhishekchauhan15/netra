@@ -3,18 +3,24 @@
 // window.NetraGuide = { start, stop, status }.
 import { FilesetResolver, ObjectDetector } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.0/vision_bundle.mjs";
 import { chooseSide, findObstacles } from "./obstacles.js";
-import { News, Tips } from "./news.js";
+import { News, Tips, believable } from "./news.js";
+import { reconcile } from "./reconcile.js";
 
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.0/wasm";
-const MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+// EfficientDet-Lite2 (~34 COCO AP; Lite0 ~26), the user's choice 2026-12-13. In Chrome on an M3 Pro: p50 75 ms / p90 88 ms
+// a frame (Lite0: 47 / 56), 12 MB. Not yet measured on the iPhone; if the warnings lag there, go back to efficientdet_lite0.
+const MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float16/1/efficientdet_lite2.tflite";
 const DETECT_EVERY_MS = 125;      // ~8 fps
-const SCENE_EVERY_MS = 20000;     // vision-model walking instruction
+const SCENE_EVERY_MS = 20000;     // vision-model walking instruction (only when WALK_SCENE_CALLS is on)
+// Off since 2026-12-12: in that day's 18 calls Gemini took ~3 s (too late to warn), said nothing 8 times and mostly
+// repeated the on-phone warnings, while sharing the free quota (15/min) with the user's questions. Shopping keeps its look.
+const WALK_SCENE_CALLS = false;
 const SHOP_EVERY_MS = 15000;      // shopping: what is on the shelves (said only when it changed)
 // Minimum quiet between non-urgent messages. Netra's mic is muted while it talks, so this gap is the user's
 // chance to speak (measured 2026-11-30: with ~2 s gaps a spoken question never got through).
 const GLOBAL_GAP_MS = 5000;
 // After a "Stop" or "move left", say once that the way is open again. Not more often than this.
-const OPEN_AFTER_MS = 3000, OPEN_GAP_MS = 30000;
+const OPEN_AFTER_MS = 2000, OPEN_GAP_MS = 10000;   // "now go straight" soon after the sidestep, and again for the next one
 // No new camera frame was checked for this long: guidance is blind and must say so.
 const LOST_MS = 3000;
 
@@ -31,6 +37,8 @@ const VEHICLES = new Set(["car", "bike", "bus", "truck"]);
 const STILL = new Set(["chair", "bench", "sofa", "bed", "table", "plant", "fridge", "toilet", "suitcase", "hydrant", "meter", "sign", "obstacle"]);
 
 // Obstacle warning: a depth model in a worker finds anything standing in the walking lane, named or not (obstacles.js).
+// The Mac's bigger detector (backend/app/detector.py) names what the phone's small one sees: one picture at a time.
+const SERVER_EVERY_MS = 250, SERVER_SIZE = 384, SERVER_TIMEOUT_MS = 3000, SERVER_RETRY_MS = 5000, SERVER_STATS_MS = 30000;
 const DEPTH_EVERY_MS = 250;       // at most 4 times a second; slower phones just go at their own pace
 const DEPTH_TOO_SLOW_MS = 1500;   // at walking speed that's 2 m travelled before the warning: useless, so switch it off
 const OBSTACLE_FRESH_MS = 1500;
@@ -82,8 +90,12 @@ const T = {
   coming: { en: "Careful, {L} coming {Z}, {M}.", hi: "ध्यान दें, {Z} {L} आ रहा है, {M}।", kn: "ಗಮನಿಸಿ, {Z} {L} ಬರುತ್ತಿದೆ, {M}." },
   careful: { en: "Careful, {L} {Z}, {M}.", hi: "ध्यान दें, {Z} {L}, {M}।", kn: "ಗಮನಿಸಿ, {Z} {L}, {M}." },
   close: { en: "Stop. {L} {Z}, {M}.", hi: "रुकिए, {Z} {L}, {M}।", kn: "ನಿಲ್ಲಿ, {Z} {L}, {M}." },
-  steer: { en: "{L} ahead, {M}. Move a bit {D}.", hi: "सामने {L}, {M}। थोड़ा {D} चलिए।", kn: "ಮುಂದೆ {L}, {M}. ಸ್ವಲ್ಪ {D} ಸರಿಯಿರಿ." },
-  step: { left: { en: "Move left.", hi: "बाएँ हटिए।", kn: "ಎಡಕ್ಕೆ ಸರಿಯಿರಿ." }, right: { en: "Move right.", hi: "दाएँ हटिए।", kn: "ಬಲಕ್ಕೆ ಸರಿಯಿರಿ." } },
+  // Each sidestep says what comes after it (the user, 2026-12-13: "move a bit left, then straight").
+  steer: { en: "{L} ahead, {M}. Move a bit {D}, then go straight.", hi: "सामने {L}, {M}। थोड़ा {D} हटिए, फिर सीधे चलिए।",
+           kn: "ಮುಂದೆ {L}, {M}. ಸ್ವಲ್ಪ {D} ಸರಿಯಿರಿ, ನಂತರ ನೇರವಾಗಿ ನಡೆಯಿರಿ." },
+  step: { left: { en: "Move left, then go straight.", hi: "बाएँ हटिए, फिर सीधे चलिए।", kn: "ಎಡಕ್ಕೆ ಸರಿಯಿರಿ, ನಂತರ ನೇರವಾಗಿ ನಡೆಯಿರಿ." },
+          right: { en: "Move right, then go straight.", hi: "दाएँ हटिए, फिर सीधे चलिए।", kn: "ಬಲಕ್ಕೆ ಸರಿಯಿರಿ, ನಂತರ ನೇರವಾಗಿ ನಡೆಯಿರಿ." } },
+  stillAhead: { en: "Still blocked ahead.", hi: "आगे अब भी रास्ता बंद है।", kn: "ಮುಂದೆ ಇನ್ನೂ ದಾರಿ ಮುಚ್ಚಿದೆ." },
   noGround: { en: "I can't see the ground ahead. Slow down.", hi: "आगे ज़मीन नहीं दिख रही। धीरे चलिए।", kn: "ಮುಂದೆ ನೆಲ ಕಾಣುತ್ತಿಲ್ಲ. ನಿಧಾನವಾಗಿ ನಡೆಯಿರಿ." },
   tilt: { down: { en: "Your phone is tilted down. Please straighten it.", hi: "फ़ोन नीचे की तरफ़ झुका है। सीधा कीजिए।", kn: "ಫೋನ್ ಕೆಳಗೆ ಬಾಗಿದೆ. ನೇರ ಮಾಡಿ." },
           up: { en: "Your phone is tilted up. Please straighten it.", hi: "फ़ोन ऊपर की तरफ़ झुका है। सीधा कीजिए।", kn: "ಫೋನ್ ಮೇಲೆ ಬಾಗಿದೆ. ನೇರ ಮಾಡಿ." } },
@@ -97,7 +109,7 @@ const T = {
   clearNo: { en: "Not fully: {L} ahead, {M}.", hi: "पूरा साफ़ नहीं: सामने {L}, {M}।", kn: "ಪೂರ್ತಿ ಖಾಲಿ ಇಲ್ಲ: ಮುಂದೆ {L}, {M}." },
   a: { en: "a ", hi: "", kn: "" },
   // Only about things standing in the way: kerbs, small steps and potholes are not detected.
-  clear: { en: "Nothing close ahead now.", hi: "अब सामने पास में कुछ नहीं है।", kn: "ಈಗ ಮುಂದೆ ಹತ್ತಿರ ಏನೂ ಇಲ್ಲ." },
+  clear: { en: "Now go straight. Nothing close ahead.", hi: "अब सीधे चलिए, सामने पास में कुछ नहीं है।", kn: "ಈಗ ನೇರವಾಗಿ ನಡೆಯಿರಿ, ಮುಂದೆ ಹತ್ತಿರ ಏನೂ ಇಲ್ಲ." },
 };
 const fill = (tpl, lang, v) => {
   // English labels are lowercase inside a sentence ("Careful, car coming") and capitalised at its start.
@@ -137,8 +149,10 @@ async function loadDetector() {
 }
 
 /**
- * start({ video, canvas, mirrored, lang, speak(text, urgent), buzz(pattern), sceneTick(objectsSummary) })
+ * start({ video, canvas, mirrored, lang, speak(text, urgent), buzz(pattern), sceneTick(objectsSummary), walking(), dangerOnly() })
  * sceneTick returns a Promise of a spoken instruction ("" = nothing new) or throws with a readable message.
+ * walking() false (app.js guide mode): detection, depth and the boxes go on, but no steering, look ahead, tilt or
+ * "the way is clear"; dangerOnly() true then still says the danger "Stop" (without "move left / right").
  */
 // ---------------------------------------------------------------- obstacle warning
 let depthWorker = null, depthState = "off", depthDevice = "";   // off | loading | ready | failed
@@ -177,9 +191,60 @@ function onDepth(msg) {
   // Two pictures in a row must agree before anything is said: one odd frame is not an obstacle.
   if (near && s.depthPrev && Math.abs(near.ahead.d - s.depthPrev.ahead.d) < 1) {
     s.obstacle ||= { id: s.nextId++, kind: "obstacle", name: "obstacle", zone: "ahead", cx: 0.5, area: 0, ttc: Infinity, approaching: false, stable: true };
-    Object.assign(s.obstacle, { d: near.ahead.d, close: near.ahead.d < DANGER_M, at: now, left: near.left, right: near.right });
+    Object.assign(s.obstacle, { d: near.ahead.d, close: near.ahead.d < DANGER_M, at: now, left: near.left, right: near.right, offset: near.ahead.offset });
   }
   s.depthPrev = near;
+}
+const freshServerStats = (now) => ({ since: now, sent: 0, ok: 0, failed: 0, rtt: [], serverMs: [], renamed: {}, vetoed: 0, lastError: "" });
+let serverShot = null;   // reused canvas for the small picture sent to the Mac
+/** Send a small picture to the Mac's detector, one at a time; its answer renames the phone's detections (reconcile.js). */
+async function maybeServerDetect(s, now) {
+  if (!s.serverDetector?.() || s.serverOff || s.serverBusy || now - s.serverLast < SERVER_EVERY_MS || now < s.serverPauseUntil) return;
+  s.serverBusy = true; s.serverLast = now;
+  const st = s.serverStats;
+  try {
+    serverShot ||= document.createElement("canvas");
+    serverShot.width = serverShot.height = SERVER_SIZE;   // the model squashes every picture to 384x384 anyway
+    serverShot.getContext("2d").drawImage(s.video, 0, 0, SERVER_SIZE, SERVER_SIZE);
+    const blob = await new Promise((resolve) => serverShot.toBlob(resolve, "image/jpeg", 0.75));
+    if (!blob) throw new Error("couldn't make the picture");
+    const form = new FormData();
+    form.append("image", blob, "frame.jpg");
+    st.sent++;
+    const res = await fetch("/api/detect", { method: "POST", body: form, signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+    const body = await res.json().catch(() => null);
+    if (res.status === 404) {   // switched off on the server: phone-only for this session
+      s.serverOff = true;
+      s.report?.("server detector off", { why: body?.error?.message || "HTTP 404" });
+      return;
+    }
+    if (!res.ok || !body?.objects) {
+      st.failed++; st.lastError = body?.error?.message || "HTTP " + res.status;
+      s.serverPauseUntil = performance.now() + SERVER_RETRY_MS;   // still loading, or broken: the phone's detector carries on
+      return;
+    }
+    if (run !== s) return;
+    s.server = { capturedAt: now, objects: body.objects };
+    st.ok++; st.rtt.push(performance.now() - now); st.serverMs.push(body.ms);
+  } catch (e) {
+    st.failed++; st.lastError = String(e).slice(0, 160);
+    s.serverPauseUntil = performance.now() + 2000;
+    console.warn("Netra guide: the Mac's detector didn't answer; using the phone's own", e);
+  } finally {
+    s.serverBusy = false;
+    reportServerStats(s);
+  }
+}
+/** Every 30 s: how fast and how useful the Mac's detector was (time-sensitive: a slow answer can't fix names in time). */
+function reportServerStats(s) {
+  const st = s.serverStats, now = performance.now();
+  if (now - st.since < SERVER_STATS_MS || !st.sent) return;
+  const pick = (a, q) => (a.length ? Math.round([...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * q))]) : null);
+  s.report?.("server detect stats", { seconds: Math.round((now - st.since) / 1000), sent: st.sent, ok: st.ok, failed: st.failed,
+    round_trip_median_ms: pick(st.rtt, 0.5), round_trip_p90_ms: pick(st.rtt, 0.9), mac_median_ms: pick(st.serverMs, 0.5),
+    renamed_frames: st.renamed, vetoed_frames: st.vetoed, last_error: st.lastError || undefined, beeps: s.beeps || 0 });
+  s.beeps = 0;
+  s.serverStats = freshServerStats(now);
 }
 async function maybeDepth(s, now) {
   if (depthState !== "ready" || s.depthBusy || now - s.lastDepth < DEPTH_EVERY_MS || s.mirrored) return;
@@ -207,7 +272,7 @@ function inView(s, now) {
 function freeSide(s, tracks, thing) {
   const { side, why } = chooseSide(s.obstacle, tracks, thing);
   const m = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
-  s.report?.("guide side", { side, why, thing: thing.name, cx: m(thing.cx), left: m(s.obstacle?.left), right: m(s.obstacle?.right) });
+  s.report?.("guide side", { side, why, thing: thing.name, sure: m(thing.sure), cx: m(thing.cx), left: m(s.obstacle?.left), right: m(s.obstacle?.right) });
   return side;
 }
 const blockedAhead = (s) => !!s.obstacle || s.tracks.some((t) => t.stable && t.zone === "ahead" && t.d < STEER_M);
@@ -233,7 +298,7 @@ function maybeTilt(s, now) {
 
 async function start(opts) {
   stop();
-  const session = { ...opts, tracks: [], nextId: 1, lastAlertAt: 0, lastScene: 0, sceneBusy: false, lastTick: 0, lastGood: 0, lastFrame: -1, framesSeen: 0, depthBusy: false, depthPrev: null, noGroundSince: 0, depthPitch: 0, depthTimes: [], depthMs: 0, lastDepth: 0, obstacle: null, timer: null, fps: 0, frames: 0, t0: performance.now(), lastSummary: "" };
+  const session = { ...opts, tracks: [], nextId: 1, lastAlertAt: 0, lastScene: 0, sceneBusy: false, lastTick: 0, lastGood: 0, lastFrame: -1, framesSeen: 0, depthBusy: false, depthPrev: null, noGroundSince: 0, depthPitch: 0, depthTimes: [], depthMs: 0, lastDepth: 0, obstacle: null, timer: null, fps: 0, frames: 0, t0: performance.now(), lastSummary: "", server: null, serverBusy: false, serverOff: false, serverLast: 0, serverPauseUntil: 0, serverStats: freshServerStats(performance.now()) };
   run = session;
   await loadDetector();
   if (run !== session) return; // stopped while loading
@@ -288,24 +353,30 @@ function tick(s) {
   const seen = [];
   for (const d of result.detections || []) {
     const cat = d.categories?.[0];
-    const kind = cat && WATCH[cat.categoryName];
-    if (!kind || !d.boundingBox) continue;
+    if (!cat || !d.boundingBox) continue;
     const b = d.boundingBox;
+    const named = reconcile({ name: cat.categoryName, box: [b.originX / W, b.originY / H, b.width / W, b.height / H] }, s.server, now);
+    if (named.verdict === "vetoed") { s.serverStats.vetoed++; continue; }
+    if (named.verdict === "renamed") { const k = named.from + "→" + named.name; s.serverStats.renamed[k] = (s.serverStats.renamed[k] || 0) + 1; }
+    const kind = WATCH[named.name];
+    if (!kind) continue;
     let cx = (b.originX + b.width / 2) / W;
     if (s.mirrored) cx = 1 - cx; // webcam faces the user: image left is their right
     const h = b.height / H;
     // A webcam facing the user always sees the user: a big person in the middle of the frame is them.
     if (s.mirrored && kind === "person" && h > 0.4 && Math.abs(cx - 0.5) < 0.3) continue;
-    seen.push({ kind, name: cat.categoryName, score: cat.score, box: b, cx, h, area: (b.width * b.height) / (W * H), d: distanceOf(kind, b, W, H, pitchOf(s)) });
+    seen.push({ kind, name: named.name, score: cat.score, box: b, cx, h, area: (b.width * b.height) / (W * H), d: distanceOf(kind, b, W, H, pitchOf(s)) });
   }
   updateTracks(s, seen, now);
   draw(s, W, H);
   maybeDepth(s, now);
+  maybeServerDetect(s, now);
   // The welcome is still playing: let it finish before any warning or tip (the user asked for this, 2026-12-12).
   if (s.holding?.()) { s.lastAlertAt = now; return; }
-  maybeTilt(s, now);
-  maybeNoGround(s, now);
-  decide(s, now);
+  const walking = s.walking?.() ?? true;
+  if (walking) { maybeTilt(s, now); maybeNoGround(s, now); }
+  if (walking || s.dangerOnly?.()) decide(s, now, walking);
+  if (!walking) { s.pendingScene = null; return; }   // guide mode: no walking tips
   // The vision model's tip comes last and never over something in the way: it once said "go straight" at a barrier.
   // In a shop it describes shelves, not the way to go, and aisles always look "blocked": keep it there.
   if (s.pendingScene && blockedAhead(s) && !s.shopping?.()) s.pendingScene = null;
@@ -348,11 +419,11 @@ function updateTracks(s, seen, now) {
     if (best) {
       free.delete(best.id);
       const dSmooth = best.d ? best.d * 0.6 + o.d * 0.4 : o.d;   // smooth jittery boxes
-      Object.assign(best, o, { lastSeen: now, d: dSmooth });
+      Object.assign(best, o, { lastSeen: now, d: dSmooth, hits: best.hits + 1, sure: best.sure * 0.7 + o.score * 0.3 });
       best.hist.push({ t: now, area: o.area, d: dSmooth });
       while (best.hist.length && now - best.hist[0].t > 2000) best.hist.shift();
     } else {
-      s.tracks.push({ ...o, id: s.nextId++, firstSeen: now, lastSeen: now, hist: [{ t: now, area: o.area, d: o.d }], });
+      s.tracks.push({ ...o, id: s.nextId++, firstSeen: now, lastSeen: now, hits: 1, sure: o.score, hist: [{ t: now, area: o.area, d: o.d }], });
     }
   }
   s.tracks = s.tracks.filter((t) => now - t.lastSeen < 800);
@@ -365,13 +436,13 @@ function updateTracks(s, seen, now) {
     t.close = t.d < DANGER_M || t.h > 0.6;
     // coming closer: distance shrinking, or the box clearly growing over ~1 s
     t.approaching = (dt > 0.6 && t.speed > 0.5) || (dt > 0.6 && t.area > 0.015 && t.area / Math.max(old.area, 1e-4) > 1.3);
-    t.stable = now - t.firstSeen > 300; // ignore one-frame flickers
+    t.stable = now - t.firstSeen > 300 && believable(t.kind, t.sure, t.hits); // ignore flickers and unsure vehicles
   }
   s.lastSummary = s.tracks.filter((t) => t.stable).map((t) =>
     `${t.kind} ${t.zone} ~${roundM(t.d)}m${t.approaching ? " approaching" : ""}`).join("; ");
 }
 
-function decide(s, now) {
+function decide(s, now, walking = true) {
   const lang = s.lang();
   const tracks = inView(s, now);
   const ready = tracks.filter((t) => t.stable);
@@ -392,17 +463,24 @@ function decide(s, now) {
     if (!what) continue;
     s.ping?.(pan(danger), true);
     s.buzz([200, 80, 200]);
-    if (what === "beep") return;   // they've been told; a beep is enough to say "still there, and closer"
+    if (what === "beep") { s.beeps = (s.beeps || 0) + 1; return; }   // told already: a beep says "still there, and closer"
+    if (what === "remind") {   // still in the way a few seconds after the "Stop": just the way round, or that it's still there
+      s.lastAlertAt = now;
+      const side = walking && danger.zone === "ahead" ? freeSide(s, tracks, danger) : "";
+      s.speak(side ? T.step[side][lang] : T.stillAhead[lang], true);
+      return;
+    }
     s.lastAlertAt = now;
     if (danger.zone === "ahead") s.wasBlocked = true;
     const tpl = danger.d < DANGER_M || danger.close ? T.close : STILL.has(danger.kind) ? T.careful : T.coming;
-    const side = danger.zone === "ahead" && tpl !== T.coming ? freeSide(s, tracks, danger) : "";
+    const side = walking && danger.zone === "ahead" && tpl !== T.coming ? freeSide(s, tracks, danger) : "";   // guide mode: no "move left"
     s.speak(fill(tpl, lang, { L: L(danger), Z: Z(danger), M: M(danger) }) + (side ? " " + T.step[side][lang] : ""), true);
     return;
   }
 
   const pathBusy = tracks.some((t) => t.stable && t.zone === "ahead" && t.d < STEER_M) || !!s.noGroundSince;
   if (pathBusy) s.openSince = 0; else s.openSince ||= now;
+  if (!walking) return;   // guide mode: only the danger above; no steering, no "the way is clear"
   if (now - s.lastAlertAt < GLOBAL_GAP_MS || s.userBusy() || s.isSpeaking()) return;
 
   // 2. something in the walking path, or a vehicle coming from the side
@@ -429,6 +507,7 @@ function decide(s, now) {
 }
 
 async function maybeScene(s, now) {
+  if (!WALK_SCENE_CALLS && !s.shopping?.()) return;
   if (s.sceneBusy || now - s.lastScene < (s.shopping?.() ? SHOP_EVERY_MS : SCENE_EVERY_MS) || now - s.lastAlertAt < GLOBAL_GAP_MS || s.isSpeaking() || s.userBusy()) return;
   s.sceneBusy = true; s.lastScene = now;
   try {
@@ -496,10 +575,11 @@ function describe(direction, lang) {
 }
 
 /** The "Stop. … ahead, 1 metre." warnings, so app.js can fetch their sound in advance. */
-const urgentPhrases = (lang) => ["obstacle", "person", "bike", "car", "chair", "dog"].flatMap((k) => {
-  const stop = fill(T.close, lang, { L: T.label[k][lang], Z: T.zone.ahead[lang], M: T.metres[lang](1) });
-  return [`${stop} ${T.step.left[lang]}`, `${stop} ${T.step.right[lang]}`, stop];
-});
+const urgentPhrases = (lang) => [T.step.left[lang], T.step.right[lang], T.stillAhead[lang],   // the short reminders
+  ...["obstacle", "person", "bike", "car", "chair", "dog"].flatMap((k) => {
+    const stop = fill(T.close, lang, { L: T.label[k][lang], Z: T.zone.ahead[lang], M: T.metres[lang](1) });
+    return [`${stop} ${T.step.left[lang]}`, `${stop} ${T.step.right[lang]}`, stop];
+  })];
 
 /** Everything Netra can name aloud. Exported for tests. */
 const spokenKinds = () => [...new Set(Object.values(WATCH))].map((kind) => ({ kind, label: T.label[kind], height: REAL_HEIGHT_M[kind] }));
@@ -507,5 +587,6 @@ const spokenKinds = () => [...new Set(Object.values(WATCH))].map((kind) => ({ ki
 /** Look again soon (after a change of mode), instead of waiting for the next regular look. */
 function lookSoon() { if (run) run.lastScene = performance.now() - (run.shopping?.() ? SHOP_EVERY_MS : SCENE_EVERY_MS) + 2000; }
 
-window.NetraGuide = { start, stop, status, lookSoon, loadDetector, describe, distanceOf, urgentPhrases, spokenKinds };
+// decide: for the browser tests, which feed it made-up sightings (guide mode must not steer)
+window.NetraGuide = { start, stop, status, lookSoon, loadDetector, describe, distanceOf, urgentPhrases, spokenKinds, decide };
 window.dispatchEvent(new Event("netra-guide-ready"));

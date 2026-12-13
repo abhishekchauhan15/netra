@@ -6,10 +6,18 @@
 const GONE_MS = { vehicle: 4000, other: 10000 };    // not seen for this long = it has gone
 const GAP_MS = { vehicle: 4000, other: 10000 };     // a new one of the same sort, this soon after the last words: beep only
 const CLOSER = 0.65;                                // "clearly closer" = 35% nearer than when it was last announced
+// Still blocked after the "Stop": a short reminder ("Move right.") this often, this many times, then beeps only.
+// (2026-12-12: indoors one "Stop" was followed by beeps nobody noticed while chairs stayed in the way.)
+const REMIND_MS = 4000, REMINDS = 2;
 const PASSED_M = 1.5, PASSED_MS = 2000;             // the nearest one is suddenly this much further: the last was passed
 
 const VEHICLES = new Set(["car", "bike", "bus", "truck"]), ANIMALS = new Set(["dog", "cow", "horse", "sheep", "cat"]);
 /** A chair the detector sees only now and then is the same "obstacle" the depth model sees: they share one story. */
+// A vehicle sets off "Stop" and "coming" warnings, so it needs more proof than a chair: a plastic-covered office chair
+// was called "motorcycle" for a moment indoors (2026-12-12; on a still photo of it the model's best guess was 27%).
+export const VEHICLE_MIN_SCORE = 0.6, VEHICLE_MIN_HITS = 3;
+/** Whether a tracked `kind` is sure enough to act on: score = its smoothed confidence 0..1, hits = frames it was seen in. */
+export const believable = (kind, score, hits) => !VEHICLES.has(kind) || (score >= VEHICLE_MIN_SCORE && hits >= VEHICLE_MIN_HITS);
 export const groupOf = (kind) => (VEHICLES.has(kind) ? "vehicle" : ANIMALS.has(kind) ? "animal" : kind === "person" ? "person" : "still");
 
 export class News {
@@ -33,9 +41,9 @@ export class News {
       } else st.furtherSince = 0;
     }
   }
-  fresh(old, now) { return { seen: now, told: 0, stopped: false, d: Infinity, beepD: Infinity, at: old?.at ?? -Infinity, furtherSince: 0 }; }
+  fresh(old, now) { return { seen: now, told: 0, reminded: 0, stopped: false, d: Infinity, beepD: Infinity, at: old?.at ?? -Infinity, furtherSince: 0 }; }
 
-  /** level: "stop" (danger) or "steer". Returns "say", "beep" or "" and remembers it. */
+  /** level: "stop" (danger) or "steer". Returns "say", "remind" (short cue: still in the way), "beep" or "" and remembers it. */
   judge(t, level, now) {
     const key = groupOf(t.kind) + ":" + t.zone, vehicle = key.startsWith("vehicle");
     const st = this.stories.get(key);
@@ -46,6 +54,10 @@ export class News {
     if (first || worse) {
       st.told++; st.stopped ||= level === "stop"; st.d = st.beepD = t.d; st.at = now;
       return "say";
+    }
+    if (level === "stop" && st.told && st.reminded < REMINDS && now - st.at >= REMIND_MS && t.d <= st.d + 0.5) {
+      st.reminded++; st.at = now; st.beepD = Math.min(st.beepD, t.d);
+      return "remind";
     }
     if (level === "stop" && t.d < st.beepD * CLOSER) { st.beepD = t.d; return "beep"; }
     return "";

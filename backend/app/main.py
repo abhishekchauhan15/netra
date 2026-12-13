@@ -10,17 +10,19 @@ import math
 import re
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import assistant, modes, places, reading, speech, vision
+from . import assistant, guardrails, modes, ocr, places, reading, speech, vision, voice
+from .detector import DetectorError, detector, warm_up
 from .config import settings
 from .memory import MemoryStore
 from .speech import SpeechError
-from .vision import Turn, VisionError
+from .vision import Answer, Turn, VisionError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("netra")
@@ -32,10 +34,20 @@ MAX_AUDIO_BYTES = 10 * 1024 * 1024
 # "Netra" as STT writes it in Latin, Devanagari and Kannada script, plus common mishearings.
 WAKE = re.compile(r"(net+h?ra+|neth?ra|nethra|natra|nitra|नेत्रा?|नेतरा|ನೇತ್ರಾ?|ನೆತ್ರ)", re.IGNORECASE)
 
-app = FastAPI(title="Netra")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # The detector loads in the background (the first start downloads it); guide mode works without it meanwhile.
+    loading = asyncio.create_task(asyncio.to_thread(warm_up)) if settings.netra_server_detector else None
+    yield
+    if loading and not loading.done():
+        loading.cancel()
+
+
+app = FastAPI(title="Netra", lifespan=lifespan)
 memory = MemoryStore(settings.data_dir / "memory.json")
 sessions: dict[str, deque[Turn]] = defaultdict(lambda: deque(maxlen=settings.history_turns))
-# Guide-mode instructions get their own short history, so walking ticks don't push the user's questions out.
+# Walk mode's regular instructions (the [GUIDE] look ahead) get their own short history, so walking ticks don't push the
+# user's questions out.
 guide_sessions: dict[str, deque[Turn]] = defaultdict(lambda: deque(maxlen=3))
 # session -> (question, answer, recording) while the phone looks up where it is
 waiting_for_location: dict[str, tuple] = {}
@@ -52,10 +64,8 @@ def note_area(session_id: str, lat: float, lon: float) -> None:
 
 MAX_CLIENT_LOG_BYTES = 4096
 
-# Voice commands that switch modes, answered instantly without calling the vision model.
-GUIDE_ON = re.compile(
-    r"(guide mode|guiding mode|start guid|guide me(?! to\b)|navigation mode|walking mode|navigate me(?! to\b)|"
-    r"(?<!का )रास्ता बता|(?<!का )रास्ता दिखा|गाइड मोड|गाइड कर|ದಾರಿ ತೋರಿಸ|ಗೈಡ್ ಮೋಡ್|ಗೈಡ್ ಮಾಡ)", re.IGNORECASE)
+# Voice commands that switch modes, answered instantly without calling the vision model. Walk mode / guide mode phrases
+# are in modes.py; pausing and resuming are here.
 # Short ways to resume. Only counted as the whole sentence, so chatter containing "start" doesn't resume it.
 GUIDE_RESUME = re.compile(
     r"\W*(?:(?:netra|नेत्रा|नेत्र|ನೇತ್ರ)\W+)?(?:start|start again|resume|continue|शुरू करो|शुरू कीजिए|शुरू कर|चालू करो|ಶುರು ಮಾಡು|ಮುಂದುವರಿಸು)\W*", re.IGNORECASE)
@@ -82,8 +92,9 @@ SCENE_DIRECTIONS = [
 
 
 def detect_scene_question(text: str, mode: str) -> str | None:
-    """'clear' / 'left' / 'right' / 'ahead' when the user asks about their surroundings in guide mode."""
-    if mode != "guide" or ASSISTANT_TALK.search(text):
+    """'clear' / 'left' / 'right' / 'ahead' when the user asks about their surroundings in walk mode (the only mode
+    where the phone's live detector picture exists; in guide mode the model looks at the picture instead)."""
+    if mode != "walk" or ASSISTANT_TALK.search(text):
         return None
     for direction, rx in SCENE_DIRECTIONS:
         if rx.search(text) and (direction == "clear" or SCENE_QUESTION.search(text)):
@@ -91,13 +102,27 @@ def detect_scene_question(text: str, mode: str) -> str | None:
     return None
 
 
+def mode_after(ans: Answer, kind: str | None, mode: str) -> str | None:
+    """"walk" / "guide" when this answer should move the phone to that mode, else None (only while walking or guiding).
+    A place or route question always ends in guide mode: the offer waits there for a yes, and the yes (the phone's
+    startTrip) goes back to walk mode. Otherwise the model decides (switch_mode), e.g. "read this" while walking."""
+    if mode not in ("walk", "guide"):
+        return None
+    want = "guide" if kind in assistant.TRIPS else ans.switch_mode
+    return want if want in ("walk", "guide") and want != mode else None
+
+
 def detect_command(text: str, mode: str) -> str | None:
-    """'guide_on' / 'guide_off' / None. "Stop" only counts while guiding, so it can't end an ordinary question."""
+    """A command, or None. mode: the phone's mode: "walk", "guide", "paused", or "tap" (one question, nothing running).
+    A mode switch in any mode (while paused it resumes in that mode); "guide_off" (pause) only while walking or guiding,
+    so "stop" can't end an ordinary question; "guide_on" (resume the last mode) only while paused."""
     if ASSISTANT_TALK.search(text):
         return None
-    if mode == "guide" and GUIDE_OFF.search(text):
+    if switch := modes.detect(text):   # before "stop": "stop walking" means guide mode, not a pause
+        return switch
+    if mode in ("walk", "guide") and GUIDE_OFF.search(text):
         return "guide_off"
-    if mode != "guide" and (GUIDE_ON.search(text) or (mode == "paused" and GUIDE_RESUME.fullmatch(text))):
+    if mode == "paused" and GUIDE_RESUME.fullmatch(text):
         return "guide_on"
     return None
 
@@ -106,9 +131,13 @@ def detect_command(text: str, mode: str) -> str | None:
 EMERGENCY = re.compile(
     r"\W*(?:(?:netra|नेत्रा|नेत्र|ನೇತ್ರ)\W+)?(?:(?:it'?s an )?emergency|help|help help|help me|call for help|i need help|bachao|"
     r"बचाओ|मदद|मदद करो|मदद चाहिए|इमरजेंसी|ಸಹಾಯ|ಸಹಾಯ ಮಾಡಿ|ಕಾಪಾಡಿ|ಎಮರ್ಜೆನ್ಸಿ)\W*", re.IGNORECASE)
-YES = re.compile(
-    r"\W*(?:(?:netra|नेत्रा|नेत्र|ನೇತ್ರ)\W+)?(?:yes|yeah|yep|yes please|ok|okay|sure|go ahead|proceed|let'?s go|start|haan|haan ji|"
-    r"हाँ|हां|हाँ जी|हां जी|जी|जी हाँ|ठीक है|चलो|चलिए|ಹೌದು|ಸರಿ|ಹೂಂ|ಆಯ್ತು|ತೋರಿಸು)\W*", re.IGNORECASE)
+_YES_WORDS = (r"(?:yes|yeah|yep|yes please|please|ok|okay|sure|go ahead|proceed|let'?s go|start|chalo|haan|haan ji|"
+              r"take me|guide me|lead me|lead the way|show me the way|start walking|start navigation|go|let'?s do it|"
+              r"there|now|ji|"
+              r"हाँ|हां|हाँ जी|हां जी|जी|जी हाँ|ठीक है|चलो|चलिए|ले चलो|ले चलिए|रास्ता बताओ|वहाँ|"
+              r"ಹೌದು|ಸರಿ|ಹೂಂ|ಆಯ್ತು|ತೋರಿಸು|ಹೋಗೋಣ|ಕರೆದುಕೊಂಡು ಹೋಗು|ದಾರಿ ತೋರಿಸು|ಅಲ್ಲಿಗೆ)")
+# One or more of them: "yes", "yes, let's go", "okay chalo", "ಹೌದು ಹೋಗೋಣ".
+YES = re.compile(rf"\W*(?:(?:netra|नेत्रा|नेत्र|ನೇತ್ರ)\W+)?{_YES_WORDS}(?:\W+{_YES_WORDS})*\W*", re.IGNORECASE)
 NO = re.compile(
     r"\W*(?:(?:netra|नेत्रा|नेत्र|ನೇತ್ರ)\W+)?(?:no|nope|no thanks|cancel|not now|nahi|नहीं|नही|रहने दो|ಬೇಡ|ಇಲ್ಲ)\W*", re.IGNORECASE)
 TRIP_STOP = re.compile(
@@ -135,8 +164,14 @@ def detect_trip_command(text: str, offered: bool, navigating: bool) -> str | Non
     return "trip_status" if navigating and TRIP_STATUS.search(text) else None
 
 
+# The phone reaches this server through a Cloudflare tunnel, which swaps the body of a 502 or 504 for its own HTML error
+# page (checked 2026-12-12), so the phone couldn't read our message and said "server had a problem" instead of "Netra took
+# too long to look". 503 passes through untouched, and still means "a service behind Netra failed, try again".
+TUNNEL_REPLACED = {502, 504}
+
+
 def err(message: str, status: int) -> JSONResponse:
-    return JSONResponse({"error": {"message": message}}, status_code=status)
+    return JSONResponse({"error": {"message": message}}, status_code=503 if status in TUNNEL_REPLACED else status)
 
 
 def decode_image(b64: str, what: str) -> str | None:
@@ -175,6 +210,7 @@ async def health():
         "ok": True,
         "vision": vision.provider_ready(),
         "vision_provider": settings.netra_vision_provider,
+        "vision_fallbacks": vision.fallback_labels(),   # asked in this order when the main model fails
         "model": vision.provider_label(),
         "stt": speech.stt_provider(),
         "tts": speech.tts_provider(),
@@ -182,7 +218,52 @@ async def health():
         "speech": speech.stt_provider(),
         # true = this server needs the access code (X-Netra-Code) for every other /api/ call
         "locked": bool(settings.netra_access_code),
+        "detector": detector.ready if settings.netra_server_detector else "off",
+        # true = the phone can stream its microphone to /ws/voice (Deepgram + Sarvam through Pipecat); false = HTTP /api/ask only
+        "voice": voice.available(),
     }
+
+
+@app.websocket("/ws/voice")
+async def voice_socket(websocket: WebSocket, session: str = "", code: str = ""):
+    """The streaming conversation (see voice.py). The HTTP middleware doesn't see websockets, so the code is checked here."""
+    await websocket.accept()
+    if not voice.code_ok(code):
+        log.warning("blocked /ws/voice for session %s: %s access code", session[:8], "wrong" if code else "missing")
+        await websocket.close(code=voice.CLOSE_WRONG_CODE, reason=voice.PRIVATE_MESSAGE)
+        return
+    why = voice.why_unavailable()
+    if why:
+        log.warning("refused /ws/voice for session %s: %s", session[:8], why)
+        await websocket.close(code=voice.CLOSE_UNAVAILABLE, reason=f"Netra's streaming voice is off: {why}. The page uses the normal path.")
+        return
+    if not session:
+        await websocket.close(code=1008, reason="The voice socket needs ?session=<id>. Reload the page.")
+        return
+    here = places.area(area_of.get(session))
+    keyterms = [i["label"] for i in memory.list() if i.get("kind") in ("contact", "place")] + here["names"]
+    await voice.run(websocket, session, respond, decode_image, keyterms)
+
+
+MAX_DETECT_BYTES = 1024 * 1024   # the phone sends ~30-60 KB pictures
+
+
+@app.post("/api/detect")
+async def detect(image: UploadFile = File(...)):
+    """Guide mode: what's in this camera picture, by the bigger detector on this Mac. Many calls a second: logged by the phone."""
+    if not settings.netra_server_detector:
+        return err("The server's object detector is off (NETRA_SERVER_DETECTOR=false); the phone's own detector is used.", 404)
+    data = await image.read()
+    if len(data) > MAX_DETECT_BYTES:
+        return err("The picture sent for detection is too big; the phone should send a small one.", 413)
+    t0 = time.perf_counter()
+    try:
+        found = await asyncio.to_thread(detector.detect, data)
+    except DetectorError as e:
+        if e.status >= 500:
+            log.warning("detect unavailable: %s", e.message)
+        return err(e.message, e.status)
+    return {"objects": found, "ms": int((time.perf_counter() - t0) * 1000)}
 
 
 @app.post("/api/ask")
@@ -198,7 +279,7 @@ async def ask(
     # which way the camera faces: "environment" (default, the wearable / phone back camera), "user"
     # (laptop webcam, mirrored for left/right) or "photo" (uploaded picture)
     camera_facing: str = Form("environment"),
-    # the page's current mode ("guide" / "paused"), for the "stop" and "start guiding" voice commands
+    # the page's current mode ("walk" / "guide" / "paused"), for the mode commands and scene questions
     mode: str = Form("tap"),
     # where the phone is, sent only for questions that need it (weather, directions, saving a place)
     lat: float | None = Form(None, ge=-90, le=90),
@@ -238,108 +319,144 @@ async def ask(
 
         if not question:
             return {"ignored": True, "reason": "no_speech", "transcript": "", "audio": audio_stats if audio is not None else None}
-        urgent = None if skip_commands else detect_emergency(question)
-        if urgent:
-            log.info("emergency session=%s", session_id[:8])
-            return {"command": urgent, "transcript": question, "heard_language": lang, "timings": timings}
-        direction = None if skip_commands else detect_scene_question(question, mode)
-        if direction:
-            log.info("scene question session=%s %s transcript=%r", session_id[:8], direction, question[:80])
-            return {"command": "scene_query", "direction": direction, "transcript": question,
-                    "heard_language": lang, "timings": timings}
-        more = None if skip_commands else reading.next_part(session_id, question)   # "continue" while a page is being read
-        command = None if skip_commands or more else (detect_trip_command(question, route_offered, navigating)
-                                                       or (None if ASSISTANT_TALK.search(question) else modes.detect(question))
-                                                       or detect_command(question, mode))
-        if command:
-            log.info("command session=%s %s transcript=%r", session_id[:8], command, question[:80])
-            return {"command": command, "transcript": question, "heard_language": lang, "timings": timings}
-        if require_wake and not more and not WAKE.search(question):
-            # Guidance is paused: chatter without "Netra" in it isn't for us.
-            return {"ignored": True, "reason": "no_wake_word", "transcript": question, "heard_language": lang}
-
-        t1 = time.perf_counter()
-        history = list(sessions[session_id])
-        camera = camera_facing if camera_facing in ("environment", "user", "photo") else "environment"
-        known = await assistant.relevant(question, memory)
-        # Asked again with the location: use the answer from a moment ago instead of paying for (and waiting on) another.
-        asked, ans, earlier_wav = waiting_for_location.pop(session_id, ("", None, None))
-        if more:
-            ans = more
-            if not reading.reading(session_id):
-                reading.ended(session_id, ans)
-        elif ans is None or asked != question or not (location_denied or lat is not None):
-            reading.forget(session_id)   # a new question: "continue" no longer means the old page
-            ans = await vision.answer(reading.mark(question) + modes.MODES[modes.name(activity)]["note"], lang, frame, history, known, camera, wav, here)
-            if ans.intent == "read":
-                reading.start(session_id, ans)
-        else:
-            wav = earlier_wav
-        timings["vision_ms"] = int((time.perf_counter() - t1) * 1000)
-
-        if assistant.needs_location(ans, lat, lon):
-            if not location_denied:
-                # The phone asks for its location once, only now that it's needed, and sends the question again.
-                waiting_for_location[session_id] = (question, ans, wav)
-                # A weather question only needs the rough area; a route needs the exact spot.
-                return {"command": "need_location", "precise": ans.action["type"] != "weather", "transcript": question,
-                        "heard_language": lang, "timings": timings}
-            assistant.without_location(ans)
-        trip = None
-        if (ans.action or {}).get("type") in assistant.TRIPS:
-            t3 = time.perf_counter()
-            trip = await assistant.plan_trip(ans, memory, lat, lon, question, wav)
-            timings["map_ms"] = int((time.perf_counter() - t3) * 1000)
-        elif (ans.action or {}).get("type") in assistant.LOOKUPS:
-            t3 = time.perf_counter()
-            await assistant.look_up(ans, question, lang, history, lat, lon)
-            timings["lookup_ms"] = int((time.perf_counter() - t3) * 1000)
-
-        remembered = forgotten = None
-        action = trip or assistant.apply_action(ans, memory, position=None if lat is None or lon is None else (lat, lon))
-        if ans.intent == "remember" and ans.remember_label:
-            remembered = memory.add(ans.remember_label, ans.remember_description, thumb_b64)
-            remembered = {k: v for k, v in remembered.items() if k != "thumb"}
-        elif ans.intent == "forget" and ans.memory_match:
-            if memory.delete(ans.memory_match):
-                forgotten = ans.memory_match
-            else:
-                log.warning("Model asked to forget unknown memory id %s", ans.memory_match)
-
-        sessions[session_id].append(Turn(user=question, reply=ans.reply, scene=ans.scene))
-
-        audio_b64, tts_error = None, None
-        if want_audio and speech.tts_enabled():
-            t2 = time.perf_counter()
-            try:
-                audio_b64 = await speech.synthesize(ans.reply, ans.reply_language)
-            except SpeechError as e:
-                # The answer itself is fine; the browser voice reads it. Tell the client why.
-                tts_error = e.message
-            timings["tts_ms"] = int((time.perf_counter() - t2) * 1000)
-        timings["total_ms"] = int((time.perf_counter() - t0) * 1000)
-        log.info("ask session=%s intent=%s status=%s question=%r reply=%r %s", session_id[:8], ans.intent, ans.status, question[:120], ans.reply[:240], timings)
-
-        return {
-            "transcript": question,
-            "heard_language": lang,
-            "reply": ans.reply,
-            "reply_language": ans.reply_language,
-            "status": ans.status,
-            "intent": ans.intent,
-            "details": ans.details,
-            "memory_match": ans.memory_match or None,
-            "remembered": remembered,
-            "forgotten": forgotten,
-            "action": action,
-            "audio_mp3_b64": audio_b64,
-            "tts_error": tts_error,
-            "model": ans.model,
-            "timings": timings,
-        }
+        body = await respond(session_id, question, lang, wav=wav, frame=frame, thumb_b64=thumb_b64, camera_facing=camera_facing,
+                             mode=mode, lat=lat, lon=lon, location_denied=location_denied, route_offered=route_offered,
+                             navigating=navigating, activity=activity, skip_commands=skip_commands, require_wake=require_wake,
+                             want_audio=want_audio, timings=timings, t0=t0)
+        return body
     except (VisionError, SpeechError) as e:
         log.warning("ask failed for session %s: %s", session_id[:8], e.message)
         return err(e.message, e.status)
+
+
+async def respond(session_id: str, question: str, lang: str, *, wav: bytes | None = None, frame: str | None = None,
+                  thumb_b64: str | None = None, camera_facing: str = "environment", mode: str = "tap", lat: float | None = None,
+                  lon: float | None = None, location_denied: bool = False, route_offered: bool = False, navigating: bool = False,
+                  activity: str = "walk", skip_commands: bool = False, require_wake: bool = False, want_audio: bool = True,
+                  timings: dict[str, int] | None = None, t0: float | None = None,
+                  progress: assistant.Progress | None = None) -> dict | JSONResponse:
+    """Everything after the transcript: commands answered on the phone, the vision model, actions, the voice.
+    Shared by /api/ask (one request per question) and the voice pipeline (/ws/voice, streaming). Raises VisionError / SpeechError.
+    progress (voice only): says short lines ("Okay, let me look this up for you.") while a search runs."""
+    timings = {} if timings is None else timings
+    t0 = time.perf_counter() if t0 is None else t0
+    here = places.area(area_of.get(session_id))   # local place names, for the model and the map search
+    urgent = None if skip_commands else detect_emergency(question)
+    if urgent:
+        log.info("emergency session=%s", session_id[:8])
+        return {"command": urgent, "transcript": question, "heard_language": lang, "timings": timings}
+    direction = None if skip_commands else detect_scene_question(question, mode)
+    if direction:
+        log.info("scene question session=%s %s transcript=%r", session_id[:8], direction, question[:80])
+        return {"command": "scene_query", "direction": direction, "transcript": question,
+                "heard_language": lang, "timings": timings}
+    more = None if skip_commands else reading.next_part(session_id, question)   # "continue" while a page is being read
+    command = None if skip_commands or more else (detect_trip_command(question, route_offered, navigating)
+                                                   or detect_command(question, mode))
+    if command:
+        log.info("command session=%s %s transcript=%r", session_id[:8], command, question[:80])
+        return {"command": command, "transcript": question, "heard_language": lang, "timings": timings}
+    if require_wake and not more and not WAKE.search(question):
+        # Guidance is paused: chatter without "Netra" in it isn't for us.
+        return {"ignored": True, "reason": "no_wake_word", "transcript": question, "heard_language": lang}
+
+    t1 = time.perf_counter()
+    history = list(sessions[session_id])
+    camera = camera_facing if camera_facing in ("environment", "user", "photo") else "environment"
+    known = await assistant.relevant(question, memory)
+    # Asked again with the location: use the answer from a moment ago instead of paying for (and waiting on) another.
+    asked, ans, earlier_wav = waiting_for_location.pop(session_id, ("", None, None))
+    fresh = False   # a new answer for this question, not the one kept while the phone found its location
+    if more:
+        ans = more
+        if not reading.reading(session_id):
+            reading.ended(session_id, ans)
+    elif ans is None or asked != question or not (location_denied or lat is not None):
+        reading.forget(session_id)   # a new question: "continue" no longer means the old page
+        fresh = True
+        # "nearest pharmacy" needs no model: straight to the map (saves 2-5 s). "Read this": Firecrawl's OCR, then the model
+        # on its text; None when that isn't a reading request or failed (logged), and the model reads the picture itself.
+        note = modes.MODES[modes.name(activity)]["note"] + (f" [Netra is in {mode} mode.]" if mode in ("walk", "guide") else "")
+        ans = (assistant.quick_trip(question, lang)
+               or await ocr.read_aloud(session_id, question, note, lang, frame, history, known, camera, wav, here, timings)
+               or await vision.answer(reading.mark(question) + note, lang, frame, history, known, camera, wav, here))
+        guardrails.check_answer(ans, question)   # before anything is saved, called, deleted or switched
+        if ans.intent == "read":
+            reading.start(session_id, ans)
+    else:
+        wav = earlier_wav
+    timings["vision_ms"] = int((time.perf_counter() - t1) * 1000)
+    kind = (ans.action or {}).get("type")
+    if progress and fresh and (kind in assistant.TRIPS or kind in assistant.LOOKUPS):
+        # Before the phone looks for its location (seconds) and the map or the web is searched, so they know it's coming.
+        # The model words it for the situation, or leaves it out; "nearest pharmacy" skipped the model: a stock line.
+        line = ans.filler.strip() if ans.model != "rules" else assistant.filler("looking", assistant._lang(ans))
+        if line:
+            await progress(line, ans.reply_language, optional=True)
+
+    if assistant.needs_location(ans, lat, lon):
+        if not location_denied:
+            # The phone asks for its location once, only now that it's needed, and sends the question again.
+            waiting_for_location[session_id] = (question, ans, wav)
+            # A weather question only needs the rough area; a route needs the exact spot.
+            return {"command": "need_location", "precise": ans.action["type"] != "weather", "transcript": question,
+                    "heard_language": lang, "timings": timings}
+        assistant.without_location(ans)
+    trip = None
+    if (ans.action or {}).get("type") in assistant.TRIPS:
+        t3 = time.perf_counter()
+        trip = await assistant.plan_trip(ans, memory, lat, lon, question, wav, progress)
+        timings["map_ms"] = int((time.perf_counter() - t3) * 1000)
+    elif (ans.action or {}).get("type") in assistant.LOOKUPS:
+        t3 = time.perf_counter()
+        await assistant.look_up(ans, question, lang, history, lat, lon)
+        timings["lookup_ms"] = int((time.perf_counter() - t3) * 1000)
+
+    remembered = forgotten = None
+    action = trip or assistant.apply_action(ans, memory, position=None if lat is None or lon is None else (lat, lon))
+    if ans.intent == "remember" and ans.remember_label:
+        remembered = memory.add(ans.remember_label, ans.remember_description, thumb_b64)
+        remembered = {k: v for k, v in remembered.items() if k != "thumb"}
+    elif ans.intent == "forget" and ans.memory_match:
+        if memory.delete(ans.memory_match):
+            forgotten = ans.memory_match
+        else:
+            log.warning("Model asked to forget unknown memory id %s", ans.memory_match)
+
+    guardrails.clean_reply(ans)   # what is spoken: no "safe to cross", no links, not too long
+    sessions[session_id].append(Turn(user=question, reply=ans.reply, scene=ans.scene))
+    switch_mode = mode_after(ans, kind, mode)
+
+    audio_b64, tts_error = None, None
+    if want_audio and speech.tts_enabled():
+        t2 = time.perf_counter()
+        try:
+            audio_b64 = await speech.synthesize(ans.reply, ans.reply_language)
+        except SpeechError as e:
+            # The answer itself is fine; the browser voice reads it. Tell the client why.
+            tts_error = e.message
+        timings["tts_ms"] = int((time.perf_counter() - t2) * 1000)
+    timings["total_ms"] = int((time.perf_counter() - t0) * 1000)
+    log.info("ask session=%s intent=%s status=%s question=%r reply=%r %s", session_id[:8], ans.intent, ans.status, question[:120], ans.reply[:240], timings)
+
+    return {
+        "transcript": question,
+        "heard_language": lang,
+        "reply": ans.reply,
+        "reply_language": ans.reply_language,
+        "status": ans.status,
+        "intent": ans.intent,
+        "details": ans.details,
+        "memory_match": ans.memory_match or None,
+        "remembered": remembered,
+        "forgotten": forgotten,
+        "action": action,
+        "switch_mode": switch_mode,
+        "audio_mp3_b64": audio_b64,
+        "tts_error": tts_error,
+        "model": ans.model,
+        "timings": timings,
+    }
 
 
 @app.post("/api/near")
@@ -400,10 +517,16 @@ async def tts(text: str = Form(...), language: str = Form("en-IN")):
     """Speak a client-side message (welcome, errors) in Netra's voice."""
     if not speech.tts_enabled():
         return err("Server voice is off (no TTS key/voice in backend/.env).", 400)
+    t0 = time.perf_counter()
     try:
-        return {"audio_mp3_b64": await speech.synthesize(text, language)}
+        audio = await speech.synthesize(text, language)
     except SpeechError as e:
+        log.warning("tts failed provider=%s lang=%s chars=%d %d ms: %s", speech.tts_provider(), language, len(text),
+                    (time.perf_counter() - t0) * 1000, e.message)
         return err(e.message, e.status)
+    ms = int((time.perf_counter() - t0) * 1000)
+    log.info("tts provider=%s lang=%s chars=%d %d ms text=%r", speech.tts_provider(), language, len(text), ms, text[:60])
+    return {"audio_mp3_b64": audio, "ms": ms}
 
 
 @app.get("/api/memory")

@@ -134,6 +134,9 @@ def test_no_key_gives_actionable_503(client, monkeypatch):
 @pytest.mark.parametrize("exc,status,needle", [
     (anthropic.RateLimitError("rl", response=httpx.Response(429, request=httpx.Request("POST", "http://x")), body=None), 429, "too many"),
     (anthropic.APIConnectionError(request=httpx.Request("POST", "http://x")), 503, "internet"),
+    # 504 and 502 go out as 503: the Cloudflare tunnel replaces a 502/504 body with its own page, hiding the message
+    (anthropic.APITimeoutError(request=httpx.Request("POST", "http://x")), 503, "took too long to look"),
+    (anthropic.InternalServerError("boom", response=httpx.Response(500, request=httpx.Request("POST", "http://x")), body=None), 503, "had a problem"),
 ])
 def test_claude_errors_are_readable(client, monkeypatch, exc, status, needle):
     use_claude(monkeypatch, FakeClaude(exc=exc))
@@ -207,25 +210,66 @@ def test_landing_then_app(client):
 
 
 @pytest.mark.parametrize("said,mode,expected", [
-    ("Netra, guide me", "tap", "guide_on"),
-    ("Netra guide mode", "hands", "guide_on"),
-    ("नेत्रा, रास्ता बताओ", "tap", "guide_on"),
-    ("ನೇತ್ರ, ದಾರಿ ತೋರಿಸು", "tap", "guide_on"),
+    # guide mode (the assistant): in any mode; "guide me" / "tell me something" only as the whole sentence
+    ("Netra, guide me", "tap", "mode_guide"),
+    ("Netra guide mode", "hands", "mode_guide"),
+    ("guide me", "guide", "mode_guide"),          # already guiding: the phone says so, still no model call
+    ("Start guiding.", "paused", "mode_guide"),
+    ("Can you tell me something?", "walk", "mode_guide"),
+    ("stop walking", "walk", "mode_guide"),       # beats "stop" (pause): leaving walk mode means guide mode
+    ("I'm done walking", "walk", "mode_guide"),
+    ("exit walking mode", "walk", "mode_guide"),
+    ("गाइड मोड", "walk", "mode_guide"),
+    ("मुझे कुछ बताओ", "walk", "mode_guide"),
+    ("चलना बंद करो", "walk", "mode_guide"),
+    ("ಗೈಡ್ ಮಾಡು", "walk", "mode_guide"),
+    ("ನೇತ್ರ, ಏನಾದರೂ ಹೇಳು", "walk", "mode_guide"),
+    ("ಗೈಡ್ ಮೋಡ್", "paused", "mode_guide"),
+    # walk mode (the walking models)
+    ("Can you walk me through the road?", "guide", "mode_walk"),
+    ("Walk me through", "guide", "mode_walk"),
+    ("walk with me", "paused", "mode_walk"),
+    ("walking mode", "guide", "mode_walk"),
+    ("Netra, navigation mode", "guide", "mode_walk"),
+    ("navigate me through the road", "guide", "mode_walk"),
+    ("help me cross the road", "guide", "mode_walk"),
+    ("guide me through the traffic", "guide", "mode_walk"),
+    ("I'm going for a walk", "guide", "mode_walk"),   # the activity: back from shopping to walking
+    ("नेत्रा, रास्ता बताओ", "tap", "mode_walk"),
+    ("वॉक मोड", "guide", "mode_walk"),
+    ("सड़क पार कराओ", "guide", "mode_walk"),
+    ("चलने में मदद करो", "guide", "mode_walk"),
+    ("ನೇತ್ರ, ದಾರಿ ತೋರಿಸು", "tap", "mode_walk"),
+    ("ರಸ್ತೆ ದಾಟಿಸು", "guide", "mode_walk"),
+    ("ನಡೆಯೋಕೆ ಸಹಾಯ ಮಾಡು", "guide", "mode_walk"),
+    # pause, in walk or guide mode
+    ("stop", "walk", "guide_off"),
     ("stop", "guide", "guide_off"),
-    ("नेत्रा बंद करो", "guide", "guide_off"),
+    ("नेत्रा बंद करो", "walk", "guide_off"),
     ("ನಿಲ್ಲಿಸು", "guide", "guide_off"),
-    ("Where is the bus stop?", "guide", None),   # a place on the road, not "stop"
-    ("What does the stop sign say?", "guide", None),
-    ("Start guiding.", "paused", "guide_on"),
+    ("stop", "paused", None),
+    ("stop", "tap", None),                        # "stop" only means something while walking or guiding
+    # resume what was running: only while paused, and only as the whole sentence
     ("Netra, start", "paused", "guide_on"),
+    ("resume", "paused", "guide_on"),
     ("शुरू करो", "paused", "guide_on"),
     ("ಶುರು ಮಾಡು", "paused", "guide_on"),
-    ("When does the film start?", "paused", None),  # chatter must not resume guidance
-    ("stop", "paused", None),
-    ("stop", "tap", None),                      # "stop" only means something while guiding
-    ("guide me", "guide", None),                # already guiding
+    ("start", "guide", None),
+    ("When does the film start?", "paused", None),  # chatter must not resume
+    # not commands
+    ("Where is the bus stop?", "walk", None),     # a place on the road, not "stop"
+    ("What does the stop sign say?", "guide", None),
+    ("navigate to the pharmacy", "guide", None),  # directions: the model / quick_trip
+    ("navigate me to the pharmacy", "guide", None),
+    ("walk me to the bus stop", "guide", None),
+    ("Can you guide me to the bus stop?", "walk", None),
+    ("take me to the nearest pharmacy", "guide", None),
+    ("tell me something about this temple", "walk", None),
+    ("फार्मेसी का रास्ता बताओ", "guide", None),    # the way TO somewhere: directions
+    ("ಫಾರ್ಮಸಿಗೆ ದಾರಿ ತೋರಿಸು", "guide", None),
+    ("कुछ बताओ इस मंदिर के बारे में", "walk", None),
     ("Netra, what is this?", "tap", None),
-    ("is this bus going to the old bus stand", "guide", None),
+    ("is this bus going to the old bus stand", "walk", None),
 ])
 def test_mode_commands(said, mode, expected):
     assert main.detect_command(said, mode) == expected
@@ -233,10 +277,12 @@ def test_mode_commands(said, mode, expected):
 
 def test_guide_command_skips_vision_and_wake_word(client, monkeypatch):
     fake = use_claude(monkeypatch, FakeClaude(claude_reply()))
-    b = client.post("/api/ask", data={"session_id": "c1", "text": "stop", "mode": "guide", "require_wake": "true"}).json()
-    assert b["command"] == "guide_off" and fake.calls == []   # "stop" works without "Netra" while guiding
-    b = client.post("/api/ask", data={"session_id": "c1", "text": "Netra guide me", "mode": "tap"}).json()
-    assert b["command"] == "guide_on" and fake.calls == []
+    b = client.post("/api/ask", data={"session_id": "c1", "text": "stop", "mode": "walk", "require_wake": "true"}).json()
+    assert b["command"] == "guide_off" and fake.calls == []   # "stop" works without "Netra" while walking
+    b = client.post("/api/ask", data={"session_id": "c1", "text": "Netra guide me", "mode": "paused", "require_wake": "true"}).json()
+    assert b["command"] == "mode_guide" and fake.calls == []   # paused: "guide me" resumes in guide mode, no model call
+    b = client.post("/api/ask", data={"session_id": "c1", "text": "walk me through the road", "mode": "guide"}).json()
+    assert b["command"] == "mode_walk" and fake.calls == []
 
 
 def test_guide_endpoint(client, monkeypatch):
@@ -273,18 +319,19 @@ def test_no_access_code_means_open(client):
 
 
 @pytest.mark.parametrize("said,mode,expected", [
-    ("Netra, what's on my left?", "guide", "left"),
-    ("what is on my right side", "guide", "right"),
-    ("anything in front of me?", "guide", "ahead"),
-    ("aage kya hai?", "guide", "ahead"),
-    ("मेरे बाएँ क्या है?", "guide", "left"),
-    ("ನನ್ನ ಬಲಕ್ಕೆ ಏನಿದೆ?", "guide", "right"),
-    ("is the path clear?", "guide", "clear"),
-    ("can I walk?", "guide", "clear"),
-    ("रास्ता साफ है?", "guide", "clear"),
-    ("what's on my left?", "tap", None),        # no live picture outside guide mode -> normal question
-    ("turn left at the shop", "guide", None),  # no question word -> not a scene question
-    ("stop", "guide", None),
+    ("Netra, what's on my left?", "walk", "left"),
+    ("what is on my right side", "walk", "right"),
+    ("anything in front of me?", "walk", "ahead"),
+    ("aage kya hai?", "walk", "ahead"),
+    ("मेरे बाएँ क्या है?", "walk", "left"),
+    ("ನನ್ನ ಬಲಕ್ಕೆ ಏನಿದೆ?", "walk", "right"),
+    ("is the path clear?", "walk", "clear"),
+    ("can I walk?", "walk", "clear"),
+    ("रास्ता साफ है?", "walk", "clear"),
+    ("what's on my left?", "tap", None),        # no live picture outside walk mode -> normal question
+    ("what's on my left?", "guide", None),      # guide mode: the model looks at the picture instead
+    ("turn left at the shop", "walk", None),  # no question word -> not a scene question
+    ("stop", "walk", None),
 ])
 def test_scene_questions(said, mode, expected):
     assert main.detect_scene_question(said, mode) == expected
@@ -292,9 +339,9 @@ def test_scene_questions(said, mode, expected):
 
 def test_scene_question_returns_command_and_skip_flag_asks_vision(client, monkeypatch):
     fake = use_claude(monkeypatch, FakeClaude(claude_reply(reply="A medical shop.", intent="surroundings")))
-    b = client.post("/api/ask", data={"session_id": "sq", "text": "what's on my left?", "mode": "guide"}).json()
+    b = client.post("/api/ask", data={"session_id": "sq", "text": "what's on my left?", "mode": "walk"}).json()
     assert b == {**b, "command": "scene_query", "direction": "left"} and fake.calls == []
-    b = client.post("/api/ask", data={"session_id": "sq", "text": "what's on my left?", "mode": "guide", "skip_commands": "true"}).json()
+    b = client.post("/api/ask", data={"session_id": "sq", "text": "what's on my left?", "mode": "walk", "skip_commands": "true"}).json()
     assert b["reply"] == "A medical shop." and len(fake.calls) == 1
 
 

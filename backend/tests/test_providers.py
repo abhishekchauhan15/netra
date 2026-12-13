@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main, speech, vision
-from app.config import settings
+from app.config import Settings, settings
 from app.memory import MemoryStore
 
 REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -224,8 +224,8 @@ def test_gemini_history_roles(gclient, monkeypatch):
 @pytest.mark.parametrize("fake,status", [
     (FakeGemini(text=None, block="SAFETY"), 422),
     (FakeGemini(text="{}", finish="SAFETY"), 422),
-    (FakeGemini(text='{"reply": "cut', finish="MAX_TOKENS"), 502),
-    (FakeGemini(text="not json"), 502),
+    (FakeGemini(text='{"reply": "cut', finish="MAX_TOKENS"), 503),   # 502 inside, sent as 503 so the tunnel keeps the message
+    (FakeGemini(text="not json"), 503),
 ])
 def test_gemini_bad_answers_are_readable(gclient, monkeypatch, fake, status):
     monkeypatch.setattr(vision, "get_gemini", lambda: fake)
@@ -265,6 +265,93 @@ def test_gemini_busy_retries_then_falls_back(gclient, monkeypatch):
 
 async def asyncio_noop():
     return None
+
+
+# ---------------------------------------------------------------- fallback providers (NETRA_VISION_FALLBACKS)
+BUSY = genai_errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "high demand"}})
+DEAD_KEY = genai_errors.ClientError(401, {"error": {"code": 401, "status": "UNAUTHENTICATED", "message": "service account disabled"}})
+
+
+@pytest.fixture
+def fallback(gclient, monkeypatch):
+    """Gemini first, OpenAI next; returns (set Gemini's fake, the OpenAI fake)."""
+    monkeypatch.setattr(settings, "netra_vision_fallbacks", "openai")
+    gpt = FakeOpenAI(content=json.dumps({**ANSWER, "reply": "From the fallback."}))
+    monkeypatch.setattr(vision, "get_openai", lambda: gpt)
+    monkeypatch.setattr(vision.asyncio, "sleep", lambda s: asyncio_noop())
+
+    def gemini(fake):
+        monkeypatch.setattr(vision, "get_gemini", lambda: fake)
+        return fake
+    return gemini, gpt
+
+
+@pytest.mark.parametrize("exc", [BUSY, httpx.ReadTimeout("slow"), DEAD_KEY], ids=["busy-503", "timeout", "dead-key-401"])
+def test_a_failing_gemini_falls_back_to_openai_at_once(gclient, fallback, exc, caplog):
+    gemini, gpt = fallback
+    caplog.set_level("INFO", logger="netra.vision")
+    g = gemini(FakeGemini(exc=exc))
+    r = gclient.post("/api/ask", data={"session_id": "fb1", "text": "what is this?", "image": JPEG})
+    assert r.status_code == 200, r.text
+    assert r.json()["reply"] == "From the fallback." and r.json()["model"] == "gpt-4o"
+    assert len(g.calls) == 1   # no Gemini retry when another provider is next: that's seconds of silence
+    assert len(gpt.calls) == 1 and gpt.calls[0]["messages"][-1]["content"][0]["type"] == "image_url"   # the picture goes too
+    assert "asking gpt-4o instead" in caplog.text and "answered by the fallback gpt-4o" in caplog.text
+
+
+def test_a_refusal_is_not_asked_again_elsewhere(gclient, fallback):
+    gemini, gpt = fallback
+    gemini(FakeGemini(text=None, block="SAFETY"))
+    r = gclient.post("/api/ask", data={"session_id": "fb2", "text": "hi"})
+    assert r.status_code == 422 and gpt.calls == []
+
+
+def test_gemini_out_of_quota_still_tries_its_other_model_first(gclient, fallback):
+    gemini, gpt = fallback
+
+    class Quota(FakeGemini):
+        async def _gen(self, **kw):
+            if not self.calls:
+                self.calls.append(kw)
+                raise genai_errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota"}})
+            return await super()._gen(**kw)
+    g = gemini(Quota(text=json.dumps(ANSWER)))
+    r = gclient.post("/api/ask", data={"session_id": "fb3", "text": "hi"})
+    assert r.status_code == 200 and [c["model"] for c in g.calls] == ["gemini-3.5-flash-lite", settings.gemini_fallback_model]
+    assert gpt.calls == []
+
+
+def test_a_fallback_without_a_key_is_skipped_and_gemini_retries_as_before(gclient, fallback, monkeypatch):
+    gemini, gpt = fallback
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    assert vision.chain() == ["gemini"] and vision.fallback_labels() == []
+    g = gemini(FakeGemini(exc=BUSY))
+    r = gclient.post("/api/ask", data={"session_id": "fb4", "text": "hi"})
+    assert r.status_code == 503 and "vision service had a problem" in r.json()["error"]["message"]
+    assert len(g.calls) == 3 and gpt.calls == []   # same model twice, then Gemini's own fallback model
+
+
+def test_when_every_provider_fails_the_main_ones_error_is_said(gclient, fallback, monkeypatch, caplog):
+    gemini, _ = fallback
+    gemini(FakeGemini(exc=DEAD_KEY))
+    resp = httpx.Response(401, request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+    monkeypatch.setattr(vision, "get_openai", lambda: FakeOpenAI(exc=openai.AuthenticationError("bad key", response=resp, body=None)))
+    r = gclient.post("/api/ask", data={"session_id": "fb5", "text": "hi"})
+    assert r.status_code == 503 and "GEMINI_API_KEY" in r.json()["error"]["message"]
+    assert "Every vision provider failed" in caplog.text and "OPENAI_API_KEY" in caplog.text
+
+
+def test_fallback_order_and_names_are_checked(monkeypatch):
+    monkeypatch.setattr(settings, "netra_vision_provider", "gemini")
+    monkeypatch.setattr(settings, "netra_vision_fallbacks", "claude,openai,gemini")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test")
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    assert vision.chain() == ["gemini", "openai"]
+    monkeypatch.setattr(settings, "anthropic_api_key", "sk-ant")
+    assert vision.chain() == ["gemini", "claude", "openai"]
+    assert Settings(_env_file=None, netra_vision_fallbacks=" OpenAI , claude").netra_vision_fallbacks == "openai,claude"
+    with pytest.raises(ValueError, match="NETRA_VISION_FALLBACKS has gpt5: use claude, openai or gemini"):
+        Settings(_env_file=None, netra_vision_fallbacks="openai,gpt5")
 
 
 @pytest.mark.skipif(not shutil.which("say"), reason="needs macOS")
@@ -341,3 +428,34 @@ def test_tts_override_without_its_key_falls_back_and_logs(monkeypatch, caplog):
     monkeypatch.setattr(settings, "netra_mac_voice", False)
     assert speech.tts_provider() == "browser"
     assert "NETRA_TTS_PROVIDER=sarvam" in caplog.text
+
+
+# ---------------------------------------------------------------- Sarvam out of credit: the Mac voice, not the phone's
+def _sarvam_402(monkeypatch):
+    real = httpx.AsyncClient
+    out_of_credit = httpx.Response(402, json={"error": {"message": "No credits available.", "code": "insufficient_quota_error"}})
+    monkeypatch.setattr(speech.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(lambda r: out_of_credit)))
+    monkeypatch.setattr(speech.settings, "netra_tts_provider", "sarvam")
+    monkeypatch.setattr(speech.settings, "sarvam_api_key", "test-key")
+
+
+def test_sarvam_out_of_credit_speaks_with_the_mac_voice(monkeypatch, caplog):
+    _sarvam_402(monkeypatch)
+    monkeypatch.setattr(speech.settings, "netra_mac_voice", True)
+    monkeypatch.setattr(speech.shutil, "which", lambda name: "/usr/bin/say")
+    said = []
+
+    async def mac(text, language):
+        said.append((text, language))
+        return "bWFj"
+    monkeypatch.setattr(speech, "_mac_tts", mac)
+    assert asyncio.run(speech.synthesize("Guide mode.", "en-IN")) == "bWFj"
+    assert said == [("Guide mode.", "en-IN")]
+    assert "out of credit" in caplog.text and "Mac voice instead" in caplog.text
+
+
+def test_sarvam_out_of_credit_without_a_mac_voice_says_what_to_do(monkeypatch):
+    _sarvam_402(monkeypatch)
+    monkeypatch.setattr(speech.settings, "netra_mac_voice", False)
+    with pytest.raises(speech.SpeechError, match="out of credit: top it up, or set NETRA_TTS_PROVIDER=mac"):
+        asyncio.run(speech.synthesize("Guide mode.", "en-IN"))

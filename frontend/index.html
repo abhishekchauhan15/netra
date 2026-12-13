@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect x='12' y='4' width='40' height='56' rx='14' fill='%23141414'/><circle cx='32' cy='22' r='8' fill='%23333'/><circle cx='32' cy='38' r='3' fill='%23ff3d2e'/></svg>" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;600;800&family=Doto:wght@900&family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+Kannada:wght@400;700&family=Noto+Sans+Devanagari:wght@400;700&display=swap" />
-  <link rel="stylesheet" href="/styles.css?v=20261212d" />
+  <link rel="stylesheet" href="/styles.css?v=20261213a" />
 </head>
 <body>
   <!-- First tap unlocks mic, camera and audio (browsers require a gesture). -->
@@ -30,7 +30,7 @@
         <div id="ring" class="ring" data-state="idle" aria-hidden="true"><span></span></div>
         <div id="stateLabel" class="state-label">Starting…</div>
         <canvas id="boxes" class="boxes" aria-hidden="true"></canvas>
-        <div id="guideBadge" class="guide-badge" hidden><span id="guideBadgeName">Guide</span> · <span id="guideInfo">loading detector…</span></div>
+        <div id="guideBadge" class="guide-badge" hidden><span id="guideBadgeName">Walk mode</span> · <span id="guideInfo">loading detector…</span></div>
         <div id="caption" class="caption" aria-live="polite"></div>
         <div id="demoCard" class="demo-card" hidden role="dialog" aria-labelledby="demoTitle">
           <span class="demo-eyebrow">Demo build</span>
@@ -42,8 +42,13 @@
       </div>
 
       <div class="controls">
-        <!-- Guide is the only mode for now. Tap to talk and Hands-free were removed on 2026-12-11. -->
-        <div class="seg"><button id="modeGuide" class="on">Pause guide</button></div>
+        <!-- Walk / Guide: the lit one is the current mode, a tap switches (by voice: "walk me through the road", "guide
+             me"). Pause / Resume: by voice "stop" / "start". Tap to talk and Hands-free were removed on 2026-12-11. -->
+        <div class="seg modes" role="group" aria-label="Mode">
+          <button id="modeWalkBtn" aria-pressed="false" disabled>Walk</button>
+          <button id="modeGuideBtn" aria-pressed="false" disabled>Guide</button>
+        </div>
+        <div class="seg"><button id="modeGuide" data-mode="off" aria-label="Netra is starting">Starting…</button></div>
         <button id="curtain" class="ghost" title="Black screen, like the wearable">Screen off</button>
       </div>
     </section>
@@ -95,8 +100,9 @@
   </div>
 
   <canvas id="canvas" hidden></canvas>
-  <script src="/app.js?v=20261212d"></script>
-  <script type="module" src="/nav.js?v=20261212d"></script>
-  <script type="module" src="/guide.js?v=20261212d"></script>
+  <script src="/app.js?v=20261213e"></script>
+  <script type="module" src="/voice.js?v=20261213c"></script>
+  <script type="module" src="/nav.js?v=20261213a"></script>
+  <script type="module" src="/guide.js?v=20261213d"></script>
 </body>
 </html>

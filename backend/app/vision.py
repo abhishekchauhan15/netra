@@ -1,10 +1,12 @@
 """Netra's brain: one model call that looks at the frame and answers the spoken question.
 
 Interchangeable providers (NETRA_VISION_PROVIDER): Claude, OpenAI or Gemini. All get the same prompt, history,
-memory and frame, and must return the same JSON answer (prompts.ANSWER_SCHEMA).
+memory and frame, and must return the same JSON answer (prompts.ANSWER_SCHEMA). NETRA_VISION_FALLBACKS lists the
+providers asked next when the main one fails in a way another could fix (see FALLBACK_ON).
 """
 
 import asyncio
+import time
 import base64
 import json
 import logging
@@ -61,10 +63,20 @@ class Answer:
     memory_match: str = ""
     action: dict = field(default_factory=dict)
     model: str = ""
+    filler: str = ""   # the model's own line to say while a lookup runs ("Let me check the weather in Hubballi."), or ""
+    switch_mode: str = ""   # "walk" / "guide": the mode this question moves the phone to; "stay" or "" for none
 
 
-def provider_label() -> str:
-    p = settings.netra_vision_provider
+# Answer fields the model may leave out (listed as required in the schema only because strict providers want that)
+OPTIONAL = ("filler", "switch_mode")
+PROVIDERS = ("claude", "openai", "gemini")
+# Failures another provider could fix: busy or out of quota (429/503), too slow (504), key rejected or service down
+# (503), a garbled or cut-off answer (502). Not 422: a refusal would be refused elsewhere too.
+FALLBACK_ON = frozenset({429, 502, 503, 504})
+
+
+def provider_label(p: str | None = None) -> str:
+    p = p or settings.netra_vision_provider
     if p == "openai":
         return settings.openai_model
     if p == "gemini":
@@ -72,8 +84,8 @@ def provider_label() -> str:
     return settings.netra_model
 
 
-def provider_ready() -> bool:
-    p = settings.netra_vision_provider
+def provider_ready(p: str | None = None) -> bool:
+    p = p or settings.netra_vision_provider
     if p == "openai":
         return bool(settings.openai_api_key)
     if p == "gemini":
@@ -118,7 +130,8 @@ def _parse(text: str | None, request_id: str, model: str) -> Answer:
         raise VisionError("Netra didn't come up with an answer. Please ask again.", 502)
     try:
         data = json.loads(text)
-        return Answer(**{k: data[k] for k in ANSWER_SCHEMA["required"]}, model=model)
+        fields = {k: data[k] for k in ANSWER_SCHEMA["required"] if k not in OPTIONAL}
+        return Answer(**fields, **{k: data.get(k) or "" for k in OPTIONAL}, model=model)
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         log.error("Model answer was not the expected JSON (request %s): %r", request_id, text[:500], exc_info=e)
         raise VisionError("Netra's answer came back garbled. Please ask again.", 502) from e
@@ -337,7 +350,12 @@ def build_gemini_contents(
     return contents
 
 
-async def _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera="environment", wav=None, around=None) -> Answer:
+async def _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera="environment", wav=None, around=None,
+                         quick_fail: bool = False) -> Answer:
+    """quick_fail: another provider is asked next, so a busy (5xx) or slow Gemini fails at once instead of being retried.
+    Its 503s came after ~2.4 s each and its timeouts after 12 s (log, 2026-12-13): a retry on top of that is a long
+    silence for a blind user, while the next provider is a fresh queue. 429 still tries the other Gemini model (own quota,
+    and it fails fast)."""
     client = get_gemini()
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT + "\n\n" + memory_block(memory_items),
@@ -355,19 +373,26 @@ async def _answer_gemini(question, language_hint, image_jpeg_b64, history, memor
         for i, model in enumerate(attempts):
             if model in out_of_quota:
                 continue
+            t0 = time.perf_counter()
+            took = lambda: int((time.perf_counter() - t0) * 1000)  # noqa: E731
             try:
                 resp = await client.aio.models.generate_content(model=model, contents=contents, config=config)
+                usage = getattr(resp, "usage_metadata", None)
+                log.info("gemini model=%s try=%d %d ms tokens in=%s thinking=%s out=%s", model, i + 1, took(),
+                         getattr(usage, "prompt_token_count", None), getattr(usage, "thoughts_token_count", None),
+                         getattr(usage, "candidates_token_count", None))
                 break
             except GEMINI_TIMEOUT:
                 # Slow today: one go on the other model, not a second wait on this one.
-                if model == attempts[-1] or not attempts[-1]:
+                if quick_fail or model == attempts[-1] or not attempts[-1]:
+                    log.warning("Gemini %s timed out after %d ms (%s)", model, took(), "another provider is next" if quick_fail else "last try")
                     raise
-                log.warning("Gemini %s took too long, trying %s", model, attempts[-1])
+                log.warning("Gemini %s took too long (%d ms), trying %s", model, took(), attempts[-1])
                 out_of_quota.add(model)
             except genai_errors.ServerError as e:
-                if i == len(attempts) - 1 or not model:
+                if quick_fail or i == len(attempts) - 1 or not model:
                     raise
-                log.warning("Gemini %s busy (HTTP %s), retrying with %s", model, e.code, attempts[i + 1])
+                log.warning("Gemini %s busy (HTTP %s) after %d ms, retrying with %s", model, e.code, took(), attempts[i + 1])
                 await asyncio.sleep(0.6)
             except genai_errors.ClientError as e:
                 if e.code != 429 or attempts[-1] in ("", model):
@@ -421,9 +446,49 @@ async def answer(
     """wav: their recording, so a misheard name can still be understood (only Gemini can listen).
     around: {city, names} of places near them, for the same reason.
     camera: "environment" (faces outward: the device, a phone's back camera), "user" (webcam facing the
-    user, so left/right are swapped for directions) or "photo" (an uploaded picture)."""
-    if settings.netra_vision_provider == "openai":
-        return await _answer_openai(question, language_hint, image_jpeg_b64, history, memory_items, camera)
-    if settings.netra_vision_provider == "gemini":
-        return await _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera, wav, around)
-    return await _answer_claude(question, language_hint, image_jpeg_b64, history, memory_items, camera)
+    user, so left/right are swapped for directions) or "photo" (an uploaded picture).
+    The main provider first, then NETRA_VISION_FALLBACKS (only those with a key) when it fails with a FALLBACK_ON status;
+    the recording and place names are Gemini-only hints, so a fallback answers from the transcript alone. When every
+    provider fails, the main one's error is raised (each failure is logged)."""
+    providers = chain()
+    failed: list[tuple[str, VisionError]] = []
+    for i, p in enumerate(providers):
+        more = i < len(providers) - 1
+        t0 = time.perf_counter()
+        try:
+            if p == "openai":
+                ans = await _answer_openai(question, language_hint, image_jpeg_b64, history, memory_items, camera)
+            elif p == "gemini":
+                ans = await _answer_gemini(question, language_hint, image_jpeg_b64, history, memory_items, camera, wav, around,
+                                           quick_fail=more)
+            else:
+                ans = await _answer_claude(question, language_hint, image_jpeg_b64, history, memory_items, camera)
+        except VisionError as e:
+            failed.append((p, e))
+            if e.status not in FALLBACK_ON:
+                raise   # a refusal: another model would refuse too
+            if more:
+                log.warning("%s failed after %d ms (HTTP %s: %s); asking %s instead", provider_label(p),
+                            int((time.perf_counter() - t0) * 1000), e.status, e.message, provider_label(providers[i + 1]))
+                continue
+            if len(failed) > 1:
+                log.error("Every vision provider failed: %s", "; ".join(f"{provider_label(q)} HTTP {x.status} ({x.message})" for q, x in failed))
+            raise failed[0][1]
+        if failed:
+            log.info("answered by the fallback %s after %s failed", ans.model, ", ".join(provider_label(q) for q, _ in failed))
+        return ans
+    raise VisionError("Netra has no vision provider set up. Set NETRA_VISION_PROVIDER in backend/.env.", 503)
+
+
+def chain() -> list[str]:
+    """The main provider, then each NETRA_VISION_FALLBACKS provider that has a key, in that order."""
+    order = [settings.netra_vision_provider]
+    for p in (x for x in settings.netra_vision_fallbacks.split(",") if x):
+        if p not in order and provider_ready(p):
+            order.append(p)
+    return order
+
+
+def fallback_labels() -> list[str]:
+    """The models asked when the main one fails, for /api/health."""
+    return [provider_label(p) for p in chain()[1:]]

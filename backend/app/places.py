@@ -24,6 +24,9 @@ ROUTER = "https://routing.openstreetmap.de/routed-foot/route/v1/foot"
 HEADERS = {"User-Agent": "netra-prototype/0.1"}   # generic on purpose: no personal details to outside services
 MAX_WALK_KM = 12
 NEARBY_KM = 2
+# Nominatim ranks by importance, not distance, and the most it gives is 40. A chain has many branches (20 DMarts within
+# 12 km of Koramangala, 2026-12-12), so 10 could leave out the nearest one.
+NAME_LIMIT = 40
 
 # what people say -> OpenStreetMap tag
 CATEGORIES = {
@@ -84,16 +87,47 @@ def _nearest(found: list[dict], lat: float, lon: float, unnamed: str = "") -> di
     return {"name": name, "area": area, "lat": float(best["lat"]), "lon": float(best["lon"])}
 
 
+NEAREST = re.compile(r"^(the |a |an )?(nearest|closest|nearby) |^(the|a|an) | near ?(me|by)$", re.IGNORECASE)
+
+
+def plain_name(title: str) -> str:
+    """"the nearest DMart near me" -> "DMart": what to look for on the map."""
+    return NEAREST.sub("", title.replace("_", " ").strip()).strip()
+
+
 def category_of(title: str) -> str | None:
     """"nearest ATM" -> "atm"; None when it's the name of one particular place."""
-    t = re.sub(r"^(the |a |an )?(nearest|closest|nearby) |^(the|a|an) | near ?(me|by)$", "", title.casefold().replace("_", " ").strip())
+    t = plain_name(title).casefold()
     t = ALSO_CALLED.get(t, t).replace(" ", "_")
     return t if t in CATEGORIES else None
 
 
+def joined(text: str) -> str:
+    """Letters said one by one belong together: "D Mart" / "D-Mart" -> "DMart", "J P Nagar" -> "JP Nagar". The map writes
+    such names both ways, and searching one spelling doesn't find the other."""
+    out, run = [], ""
+    for token in (t for t in re.split(r"[\s.\-]+", text.strip()) if t):
+        if len(token) == 1 and token.isascii() and token.isalpha():
+            run += token
+            continue
+        if len(run) == 1:
+            token = run + token
+        elif run:
+            out.append(run)
+        out.append(token)
+        run = ""
+    return " ".join(out + ([run] if run else []))
+
+
+def spellings(query: str) -> list[str]:
+    """The name as said, and joined up if it has single letters in it (one more map search, only for those)."""
+    other, as_said = joined(query), " ".join(t for t in re.split(r"[\s.\-]+", query.strip()) if t)
+    return [query] if other.casefold() == as_said.casefold() else [query, other]
+
+
 def _words(text: str) -> set[str]:
     same = {"defense": "defence", "center": "centre", "theater": "theatre", "hubli": "hubballi", "bangalore": "bengaluru", "mysore": "mysuru"}
-    return {same.get(w, w) for w in re.findall(r"\w+", text.casefold()) if len(w) > 2}
+    return {same.get(w, w) for w in re.findall(r"\w+", joined(text).casefold()) if len(w) > 2}
 
 
 def _best_named(found: list[dict], query: str) -> list[dict]:
@@ -102,6 +136,15 @@ def _best_named(found: list[dict], query: str) -> list[dict]:
     score = lambda p: len(_words(query) & _words(p.get("name") or ""))
     best = max(map(score, found), default=0)
     return [p for p in found if score(p) == best] if best else []
+
+
+async def _search_near(query: str, lat: float, lon: float, km: float) -> list[dict]:
+    """Every spelling of the name, within `km` of here, as one list."""
+    found: dict[tuple, dict] = {}
+    for q in spellings(query):
+        for p in await _nominatim("/search", {"q": q, "limit": NAME_LIMIT, "viewbox": _box(lat, lon, km), "bounded": 1}):
+            found.setdefault((p.get("osm_type"), p.get("osm_id"), p["lat"], p["lon"]), p)
+    return list(found.values())
 
 
 async def _photon(query: str, lat: float, lon: float) -> dict | None:
@@ -120,20 +163,26 @@ async def find(query: str, lat: float, lon: float, anywhere: bool = True) -> dic
     """The closest place with this name: first within reach on foot, then (if `anywhere`) in the whole world."""
     query = re.sub(r"^the ", "", query.strip(), flags=re.IGNORECASE)   # "The Leela Palace" isn't found, "Leela Palace" is
     try:
-        near = await _nominatim("/search", {"q": query, "limit": 10, "viewbox": _box(lat, lon, MAX_WALK_KM), "bounded": 1})
+        near = await _search_near(query, lat, lon, MAX_WALK_KM)
     except VisionError as e:
         log.warning("first place search is down, using the second: %s", e.message)
         near, anywhere = [], False
-    found = _nearest(_best_named(near, query), lat, lon) or await _photon(query, lat, lon)
+    found = _nearest(_best_named(near, query), lat, lon)
+    for q in ([] if found else spellings(query)):
+        if found := await _photon(q, lat, lon):
+            break
     if found or not anywhere:
         return found
     return (_nearest(_best_named(await _nominatim("/search", {"q": query, "limit": 5}), query), lat, lon))
 
 
 async def nearby(category: str, lat: float, lon: float) -> dict | None:
+    """The closest place of this kind within NEARBY_KM. A name instead of a kind ("nearest DMart") is looked for within
+    walking reach (MAX_WALK_KM): a chain store 3 km away is still the one they want."""
     tag = CATEGORIES.get(category)
-    q = f"[{tag}]" if tag else category.replace("_", " ")
-    return _nearest(await _nominatim("/search", {"q": q, "limit": 20, "viewbox": _box(lat, lon, NEARBY_KM), "bounded": 1}), lat, lon,
+    if not tag:
+        return await find(category.replace("_", " "), lat, lon, anywhere=False)
+    return _nearest(await _nominatim("/search", {"q": f"[{tag}]", "limit": 20, "viewbox": _box(lat, lon, NEARBY_KM), "bounded": 1}), lat, lon,
                     UNNAMED.get(category) or category.replace("_", " "))
 
 
@@ -194,16 +243,37 @@ def is_the_one(query: str, place: dict) -> bool:
     return _words(re.sub(r"^the ", "", query, flags=re.IGNORECASE)) <= _words(place["name"] + " " + place["area"])
 
 
+_addresses: dict[tuple[float, float], dict] = {}   # ~10 m squares: asking twice from one spot costs one map lookup
+
+
+async def address(lat: float, lon: float) -> dict:
+    """{name, road, area, city} of this spot ("" where the map has nothing)."""
+    key = (round(lat, 4), round(lon, 4))
+    if key not in _addresses:
+        here = await _nominatim("/reverse", {"lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "zoom": 18, "addressdetails": 1})
+        a = here.get("address") or {}
+        if len(_addresses) >= 256:
+            _addresses.pop(next(iter(_addresses)))
+        _addresses[key] = {
+            "name": here.get("name") or "", "road": a.get("road") or "",
+            "area": next((a[k] for k in ("neighbourhood", "suburb", "quarter", "village", "city_district") if a.get(k)), ""),
+            "city": next((a[k] for k in ("city", "town", "municipality", "county") if a.get(k)), ""),
+        }
+    return _addresses[key]
+
+
+def spoken_spot(a: dict) -> str:
+    """"60 Feet Road, Singasandra": the road and the area, for "you're at …"; "" when the map knows neither."""
+    return ", ".join(x for x in (a.get("road"), a.get("area")) if x) or a.get("name") or ""
+
+
 async def where(lat: float, lon: float) -> str:
     """Facts about this spot, for the model to say."""
-    here = await _nominatim("/reverse", {"lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "zoom": 18, "addressdetails": 1})
-    a = here.get("address") or {}
-    area = next((a[k] for k in ("neighbourhood", "suburb", "quarter", "village", "city_district") if a.get(k)), "")
-    city = next((a[k] for k in ("city", "town", "municipality", "county") if a.get(k)), "")
-    if not (here.get("name") or a.get("road") or area or city):
+    a = await address(lat, lon)
+    if not (a["name"] or a["road"] or a["area"] or a["city"]):
         return "The map has nothing recorded at this spot."
-    return (f"Map position (can be off by 10 metres): near {here.get('name') or 'no named building'}, "
-            f"road: {a.get('road') or 'unnamed'}, area: {area or 'unknown'}, city: {city or 'unknown'}.")
+    return (f"Map position (can be off by 10 metres): near {a['name'] or 'no named building'}, "
+            f"road: {a['road'] or 'unnamed'}, area: {a['area'] or 'unknown'}, city: {a['city'] or 'unknown'}.")
 
 
 async def route(lat: float, lon: float, to_lat: float, to_lon: float) -> dict:

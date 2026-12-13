@@ -195,7 +195,15 @@ async def synthesize(text: str, language: str) -> str | None:
     if p == "elevenlabs":
         return await _elevenlabs_tts(text, language)
     if p == "sarvam":
-        return await _sarvam_tts(text, language)
+        try:
+            return await _sarvam_tts(text, language)
+        except SpeechError as e:
+            # Out of credit, down or slow: the Mac's own voice is better than the phone's, which on an iPhone mutes the
+            # camera (seen 2026-12-13 when Sarvam ran out of credit). Without the Mac voice the phone's voice reads it.
+            if not (settings.netra_mac_voice and shutil.which("say")):
+                raise
+            log.warning("Sarvam voice failed for %s (%s); speaking with the Mac voice instead.", language, e.message)
+            return await _mac_tts(text, language)
     if p == "mac":
         return await _mac_tts(text, language)
     return None
@@ -242,6 +250,9 @@ async def _sarvam_tts(text: str, language: str) -> str | None:
         log.error("Sarvam TTS HTTP %s for %s: %s", r.status_code, language, r.text[:500])
         if r.status_code in (401, 403):
             raise SpeechError("The speech key was rejected (check SARVAM_API_KEY); the browser voice will read it.", 503)
+        if r.status_code == 402:
+            raise SpeechError("The Sarvam voice account is out of credit: top it up, or set NETRA_TTS_PROVIDER=mac in "
+                              "backend/.env. The browser voice will read it.", 503)
         raise SpeechError("Netra's voice service failed; the browser voice will read it.", 502)
     audios = r.json().get("audios") or []
     return "".join(audios) if len(audios) == 1 else (audios[0] if audios else None)

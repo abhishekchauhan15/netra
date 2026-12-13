@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -13,6 +14,18 @@ class Settings(BaseSettings):
 
     # ---- Vision + reasoning: which provider looks at the frame and answers.
     netra_vision_provider: Literal["claude", "openai", "gemini"] = "gemini"
+    # Asked in this order when that provider fails in a way another could fix (busy, out of quota, too slow, key rejected,
+    # unreachable, garbled answer), e.g. "openai" or "openai,claude". Only providers whose key is set are used; empty: none.
+    netra_vision_fallbacks: str = ""
+
+    @field_validator("netra_vision_fallbacks")
+    @classmethod
+    def _known_fallbacks(cls, v: str) -> str:
+        names = [p.strip().lower() for p in v.split(",") if p.strip()]
+        unknown = [p for p in names if p not in ("claude", "openai", "gemini")]
+        if unknown:
+            raise ValueError(f"NETRA_VISION_FALLBACKS has {', '.join(unknown)}: use claude, openai or gemini, comma-separated.")
+        return ",".join(names)
 
     # Claude
     anthropic_api_key: str = ""
@@ -68,8 +81,21 @@ class Settings(BaseSettings):
     elevenlabs_tts_model: str = "eleven_v4_turbo"
     elevenlabs_voice_id: str = ""
 
+    # Guide mode: the phone also sends small pictures here to RF-DETR nano (detector.py), which corrects what its own
+    # small detector calls things. The model (~103 MB) downloads on first start. false = phone-only detection.
+    netra_server_detector: bool = True
+    # dfine_m_obj2coco (D-FINE medium, Objects365, 79 MB, ~190 ms, default), dfine_s_obj2coco (small, ~95 ms), dfine_s
+    # (small COCO, the old default) or rfdetr_nano: see detector.py for the measurements.
+    netra_detector_model: Literal["dfine_m_obj2coco", "dfine_s_obj2coco", "dfine_s", "rfdetr_nano"] = "dfine_m_obj2coco"
+
     # Web search for AI (free tier). Empty = the keyless search in lookup.py.
     tavily_api_key: str = ""
+
+    # Reading aloud ("read this"): Firecrawl OCRs the picture first and the vision model turns its text into the reply
+    # (ocr.py). Empty key, or any Firecrawl failure: the vision model reads the picture itself. Key: firecrawl.dev.
+    firecrawl_api_key: str = ""
+    # They wait in silence, and a failure still costs the model's own read after it.
+    firecrawl_timeout_s: float = 6.0
 
     data_dir: Path = BACKEND_DIR / "data"
     history_turns: int = 6

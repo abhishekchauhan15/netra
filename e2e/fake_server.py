@@ -5,6 +5,7 @@ Usage (from backend/): uv run python ../e2e/fake_server.py <port> <data_dir>
 
 import json
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -43,6 +44,12 @@ def script(question: str) -> dict:
         soon = (datetime.now(timezone(timedelta(hours=5, minutes=30))) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M")
         return {**base, "reply": "Saved.", "reply_language": "en-IN", "intent": "assistant", "scene": "",
                 "action": {**base["action"], "type": "event", "title": "Meeting with Suresh", "starts_at": soon}}
+    if "apollo" in q:   # the user's walk -> guide -> walk scenario (smoke test); a route offer moves the phone to guide
+        return {**base, "reply": "", "reply_language": "en-IN", "intent": "assistant", "scene": "",
+                "action": {**base["action"], "type": "navigate", "title": "Apollo Pharmacy"}}
+    if "read this letter" in q:   # the model moving them to guide mode itself (switch_mode)
+        return {**base, "reply": "It's a letter from the bank about your account.", "reply_language": "en-IN",
+                "intent": "read", "scene": "a bank letter", "switch_mode": "guide"}
     if "leela" in q:
         return {**base, "reply": "", "reply_language": "en-IN", "intent": "assistant", "scene": "",
                 "action": {**base["action"], "type": "navigate", "title": "Leela Palace"}}
@@ -54,6 +61,10 @@ def script(question: str) -> dict:
                 "intent": "document", "scene": "a bill, too far"}
     return {**base, "reply": "ಐನೂರು ರೂಪಾಯಿ ನೋಟು.", "reply_language": "kn-IN", "intent": "money",
             "scene": "500 note", "details": [{"label": "Total", "value": "₹500"}]}
+
+
+# What the server adds to each question for the model ("… [Netra is in walk mode.]")
+MODE_NOTE = re.compile(r"\s*\[Netra is in [^\]]*\]$")
 
 
 class ScriptedClaude:
@@ -68,7 +79,10 @@ class ScriptedClaude:
         has_image = last[0]["type"] == "image"
         text = last[-1]["text"]
         question = text.split('User said: "', 1)[1].rsplit('"', 1)[0]
+        question = MODE_NOTE.sub("", question)   # the tests check the user's own words
         ScriptedClaude.calls.append({"question": question, "has_image": has_image})
+        if "too slow" in question.lower():   # the model timing out, as Gemini did on 2026-12-12
+            raise vision.VisionError("Netra took too long to look. Please ask again.", 504)
         return SimpleNamespace(stop_reason="end_turn", model="scripted-claude", _request_id="e2e",
                                content=[SimpleNamespace(type="text", text=json.dumps(script(question)))])
 
@@ -85,6 +99,8 @@ async def fake_transcribe(wav: bytes, names=None) -> tuple[str, str]:
 
 # 300 m north, then left (west) for 100 m
 async def fake_find(query, lat, lon):
+    if "apollo" in query.lower():   # 200 m from where the directions test ends (the phone may reuse that fix)
+        return {"name": "Apollo Pharmacy", "area": "", "lat": 12.0045, "lon": 77.0}
     return {"name": "Leela Palace", "area": "", "lat": 12.0027, "lon": 76.99908}
 
 
@@ -117,6 +133,7 @@ if __name__ == "__main__":
     for name in Settings.model_fields:
         setattr(settings, name, getattr(defaults, name))
     settings.netra_vision_provider = "claude"
+    settings.netra_server_detector = False   # no 103 MB model download in tests; the phone uses its own detector
     settings.netra_speech_provider = "sarvam"
     settings.openai_api_key = settings.deepgram_api_key = settings.elevenlabs_api_key = ""
     settings.anthropic_api_key = "scripted"

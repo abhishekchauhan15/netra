@@ -110,7 +110,8 @@ def test_search_kicks_in_after_the_limit_and_keeps_contacts_and_events(memory, m
 @pytest.mark.parametrize("said", ["Remind me to stop at the bank at 5", "What did I note about the front door?",
                                   "ಅಮ್ಮಂಗೆ ಕಾಲ್ ಮಾಡು", "What's the meeting ahead?"])
 def test_assistant_requests_are_not_walking_commands(said):
-    assert main.detect_command(said, "guide") is None and main.detect_scene_question(said, "guide") is None
+    for mode in ("walk", "guide"):
+        assert main.detect_command(said, mode) is None and main.detect_scene_question(said, mode) is None
 
 
 # ---------------------------------------------------------------- weather and web search
@@ -326,7 +327,7 @@ def test_emergency_words(said, want):
 
 def test_guide_me_to_a_place_is_directions_not_guide_mode():
     assert main.detect_command("Can you guide me to the Leela Palace?", "paused") is None
-    assert main.detect_command("guide me", "paused") == "guide_on"
+    assert main.detect_command("guide me", "paused") == "mode_guide"   # while paused: resumes in guide mode
 
 
 def test_map_outage_is_readable_and_hides_the_position(monkeypatch, caplog):
@@ -392,6 +393,69 @@ def test_a_far_place_heard_right_is_not_second_guessed():
     assert places.is_the_one("the Mysore Palace", mysuru) and not places.is_the_one("Hawaii Funds", {"name": "Hawaii", "area": ""})
 
 
+@pytest.mark.parametrize("said,want", [
+    ("D Mart", ["D Mart", "DMart"]), ("D-Mart", ["D-Mart", "DMart"]), ("d mart", ["d mart", "dmart"]), ("DMart", ["DMart"]),
+    ("Dmart", ["Dmart"]), ("J P Nagar", ["J P Nagar", "JP Nagar"]), ("Leela Palace", ["Leela Palace"]), ("St. Mark's Road", ["St. Mark's Road"]),
+])
+def test_letters_said_apart_are_also_searched_joined(said, want):
+    assert places.spellings(said) == want
+
+
+@pytest.mark.parametrize("title,want", [("nearest DMart", "DMart"), ("the nearest D Mart near me", "D Mart"), ("Leela Palace", "Leela Palace")])
+def test_nearest_is_not_part_of_the_name(title, want):
+    assert places.plain_name(title) == want
+
+
+# Koramangala, 2026-12-12: OpenStreetMap calls most branches "DMart"; one shop 8.7 km away is "D Mart".
+KORAMANGALA = (12.9352, 77.6245)
+MAP = {"DMart": [{"name": "DMart", "display_name": "DMart, 1st Main Road, Bengaluru", "lat": "12.9321517", "lon": "77.6346228", "osm_type": "node", "osm_id": 1},
+                 {"name": "DMart Ready", "display_name": "DMart Ready, Bengaluru", "lat": "12.9500", "lon": "77.6300", "osm_type": "node", "osm_id": 2},
+                 {"name": "DMart", "display_name": "DMart, Whitefield, Bengaluru", "lat": "12.97", "lon": "77.72", "osm_type": "way", "osm_id": 3}],
+       "D Mart": [{"name": "D Mart", "display_name": "D Mart, 3rd E Cross, Bengaluru", "lat": "13.0055402", "lon": "77.6595826", "osm_type": "node", "osm_id": 4}]}
+
+
+@pytest.fixture
+def osm(monkeypatch):
+    """Fake Nominatim and Photon behind the real places code (no network, no 1-second wait)."""
+    asked = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        q = request.url.params.get("q", "")
+        asked.append((request.url.host, q, request.url.params.get("limit")))
+        if request.url.host == "photon.komoot.io":
+            return httpx.Response(200, json={"features": []})
+        return httpx.Response(200, json=MAP.get(next((k for k in MAP if k.casefold() == q.casefold()), ""), []))
+    real = httpx.AsyncClient
+    monkeypatch.setattr(places.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(answer), **kw))
+
+    async def no_wait(_):
+        return None
+    monkeypatch.setattr(places.asyncio, "sleep", no_wait)
+    return asked
+
+
+@pytest.mark.parametrize("said", ["DMart", "D Mart", "D-Mart", "Dmart", "d mart"])
+def test_nearest_dmart_is_found_whatever_the_spelling(osm, said):
+    for search in (places.find, places.nearby):
+        found = asyncio.run(search(said, *KORAMANGALA))
+        assert (found["name"], found["area"]) == ("DMart", "1st Main Road"), (search.__name__, found)
+    assert all(limit == str(places.NAME_LIMIT) for host, _, limit in osm if host == "nominatim.openstreetmap.org")
+
+
+def test_nearest_dmart_is_offered_as_a_walk(ask, osm, monkeypatch):
+    async def route(*a):
+        return {"distance_m": 1597, "minutes": 21, "line": [], "steps": []}
+    monkeypatch.setattr(places, "route", route)
+    b = ask[0](proposal("nearby", "nearest D Mart"), lat=str(KORAMANGALA[0]), lon=str(KORAMANGALA[1]), text="take me to the nearest D Mart").json()
+    assert b["reply"] == "DMart, 1st Main Road is 1.6 kilometres away, about 21 minutes on foot. Shall I guide you there?"
+    assert b["action"]["type"] == "route_offer"
+
+
+def test_a_chain_with_no_branch_in_reach_says_so(ask, osm):
+    b = ask[0](proposal("nearby", "Big Bazaar"), lat=str(KORAMANGALA[0]), lon=str(KORAMANGALA[1])).json()
+    assert b["reply"] == "The map shows no Big Bazaar within walking distance. There may be one that isn't on the map." and b["action"] is None
+
+
 @pytest.mark.parametrize("name,said,ok", [
     ("Leela Palace", "Can you guide me to the Leela Palace?", True), ("Unkal Lake", "take me to Uncle Lake", True),
     ("Defence Colony", "take me to defense colony", True), ("Hosur Circle", "Can you take me to casual circle?", False),
@@ -452,6 +516,8 @@ from app import modes  # noqa: E402
     ("Okay, let's do some shopping", "mode_shop"), ("I'm in the supermarket", "mode_shop"), ("मुझे शॉपिंग करनी है", "mode_shop"),
     ("ಶಾಪಿಂಗ್ ಮಾಡೋಣ", "mode_shop"), ("Okay, I'm going for a walk", "mode_walk"), ("done shopping", "mode_walk"),
     ("ಶಾಪಿಂಗ್ ಮುಗಿತು", "mode_walk"), ("what is this?", None), ("bus stop ahead?", None),
+    ("walk me through the road", "mode_walk"), ("stop walking", "mode_guide"), ("ವಾಕ್ ಸಾಕು", "mode_guide"),
+    ("guide me", "mode_guide"), ("guide me to the bus stop", None), ("I'm done with shopping", "mode_walk"), ("बाहर जा रहा हूँ", "mode_walk"), ("tell me something about this temple", None),
 ])
 def test_modes_by_voice(said, want):
     assert modes.detect(said) == want
@@ -467,3 +533,304 @@ def test_a_shopping_question_tells_the_model_where_they_are(ask):
     post, asked = ask
     post(proposal("none", reply="On your right."), text="where is the Parle-G?", activity="shop")
     assert asked[-1].endswith(modes.MODES["shop"]["note"])
+
+
+# ---------------------------------------------------------------- "nearest pharmacy": straight to the map, no model
+@pytest.mark.parametrize("question,heard,kind,lang", [
+    ("What is the nearest pharmacy?", "en-IN", "pharmacy", "en-IN"),
+    ("Is there any ATM near me", "", "atm", "en-IN"),
+    ("take me to the nearest medical store", "en-IN", "pharmacy", "en-IN"),
+    ("where can I find a toilet", "en-IN", "toilet", "en-IN"),
+    ("nearest metro station", "en-IN", "railway_station", "en-IN"),
+    ("पास में मेडिकल स्टोर कहाँ है?", "en-IN", "pharmacy", "hi-IN"),     # the script decides, not speech-to-text's guess
+    ("सबसे नजदीकी अस्पताल कहाँ है", "hi-IN", "hospital", "hi-IN"),
+    ("ಹತ್ತಿರ ಆಸ್ಪತ್ರೆ ಎಲ್ಲಿದೆ?", "kn-IN", "hospital", "kn-IN"),
+    ("ಹತ್ತಿರದ ಎಟಿಎಂ ಎಲ್ಲಿದೆ", "en-IN", "atm", "kn-IN"),
+    ("nazdeek medical kahan hai", "hi-IN", "pharmacy", "hi-IN"),       # Hindi in English letters: as heard
+    ("nazdeek medical kahan hai", "", "pharmacy", "en-IN"),
+    ("paas mein ATM hai kya", "te", "atm", "en-IN"),                   # a language we don't speak: English
+])
+def test_a_nearby_kind_of_place_needs_no_model(question, heard, kind, lang):
+    ans = assistant.quick_trip(question, heard)
+    assert ans is not None and ans.action == {"type": "nearby", "title": kind}
+    assert ans.reply_language == lang and ans.reply == "" and ans.model == "rules"
+
+
+@pytest.mark.parametrize("question", [
+    "nearest DMart",                                            # a name: the model and the name search
+    "what is in front of me",                                   # nothing about a place
+    "call my doctor",                                           # a kind, but not "near"
+    "is there a hospital and an ATM nearby",                    # two kinds: the model sorts it out
+    "I have a medical emergency, is there a hospital near me",
+    "what is the embankment near me",                           # "bank" is a whole word only
+])
+def test_names_and_unclear_requests_still_go_to_the_model(question):
+    assert assistant.quick_trip(question, "en-IN") is None
+
+
+@pytest.mark.parametrize("question", [
+    "take me to the nearest Apollo Pharmacy",   # asked on the phone 2026-12-13 11:45: they want Apollo, not any pharmacy
+    "nearest SBI ATM",
+    "any Cafe Coffee Day near me",
+])
+def test_a_brand_with_a_kind_word_is_still_a_name(question):
+    """prompts.py: "A brand, chain or named shop is NOT a kind" (the DMart fix). The quick path must not undo that."""
+    assert assistant.quick_trip(question, "en-IN") is None
+
+
+def test_kind_in_takes_the_longest_word_and_whole_english_words():
+    assert assistant.kind_in("medical store") == "pharmacy"
+    assert assistant.kind_in("bank") == "bank" and assistant.kind_in("embankment") is None
+    assert assistant.kind_in("hospital or ATM") is None
+
+
+PHARMACY = {"name": "Apollo Pharmacy", "area": "60 Feet Road", "lat": 12.8870, "lon": 77.6480}
+SINGASANDRA = (12.88558, 77.64733)
+SHORT_ROUTE = {"distance_m": 420, "minutes": 6, "line": [[12.88558, 77.64733], [12.8870, 77.6480]], "steps": []}
+
+
+@pytest.fixture
+def pharmacy_map(monkeypatch):
+    """A map with one pharmacy ~170 m away. Returns (the place it finds, every call in order)."""
+    found = dict(PHARMACY)
+    calls = []
+
+    async def nearby(kind, lat, lon):
+        calls.append(("nearby", kind))
+        return found
+
+    async def route(*a):
+        calls.append(("route",))
+        return SHORT_ROUTE
+
+    async def address(lat, lon):
+        calls.append(("address",))
+        return {"name": "", "road": "60 Feet Road", "area": "Singasandra", "city": "Bengaluru"}
+    monkeypatch.setattr(places, "nearby", nearby)
+    monkeypatch.setattr(places, "route", route)
+    monkeypatch.setattr(places, "address", address)
+    monkeypatch.setattr(main, "waiting_for_location", {})
+    return found, calls
+
+
+def test_nearest_pharmacy_over_http_skips_the_model(ask, pharmacy_map):
+    post, asked = ask
+    first = post(text="What is the nearest pharmacy?").json()
+    assert first["command"] == "need_location" and first["precise"] is True
+    b = post(text="What is the nearest pharmacy?", lat=str(SINGASANDRA[0]), lon=str(SINGASANDRA[1])).json()
+    assert b["reply"] == ("The nearest pharmacy is Apollo Pharmacy, 60 Feet Road. It's 420 metres away, about 6 minutes on foot. "
+                          "Do you want to go there?")
+    assert b["action"]["type"] == "route_offer" and b["action"]["to"] == [12.8870, 77.6480]
+    assert asked == []                                                     # the model was never asked
+    assert ("address",) not in pharmacy_map[1]                              # no "you're at …" on the HTTP path: nobody hears it
+    assert pharmacy_map[1] == [("nearby", "pharmacy"), ("route",)]
+
+
+def test_an_unnamed_pharmacy_is_called_by_its_road(ask, pharmacy_map):
+    post, _ = ask
+    pharmacy_map[0]["name"] = places.UNNAMED["pharmacy"]   # the map had no name for it
+    b = post(text="nearest medical shop", lat=str(SINGASANDRA[0]), lon=str(SINGASANDRA[1])).json()
+    assert b["reply"].startswith("The nearest pharmacy is on 60 Feet Road. It's 420 metres away")
+
+
+def _respond(question, lang, said, **kw):
+    async def progress(text, language, optional=False):
+        said.append((text, language.split("-")[0], optional))   # "hi" and "hi-IN" both reach the right voice
+    return asyncio.run(main.respond("V1", question, lang, want_audio=False, mode="guide", progress=progress, **kw))
+
+
+@pytest.fixture
+def fresh_main(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "memory", MemoryStore(tmp_path / "memory.json"))
+    main.sessions.clear()
+
+    async def no_model(*a, **kw):
+        raise AssertionError("the model must not be asked for a nearby kind of place")
+    monkeypatch.setattr(main.vision, "answer", no_model)
+
+
+def test_voice_hears_what_is_happening_while_the_map_is_searched(fresh_main, pharmacy_map):
+    said = []
+    first = _respond("What is the nearest pharmacy?", "en-IN", said)
+    assert first["command"] == "need_location"
+    assert len(said) == 1 and said[0][0] in assistant.FILLERS["looking"]["en"]   # before the phone goes looking for its location
+    assert said[0][1:] == ("en", True)
+    said.clear()
+    order = pharmacy_map[1]
+    real = list(order)
+
+    async def progress_then_note(text, language, optional=False):
+        said.append((text, language.split("-")[0], optional))
+        order.append(("said",))
+    body = asyncio.run(main.respond("V1", "What is the nearest pharmacy?", "en-IN", want_audio=False, mode="guide",
+                                    lat=SINGASANDRA[0], lon=SINGASANDRA[1], skip_commands=True, progress=progress_then_note))
+    assert said == [("You're at 60 Feet Road, Singasandra. Let me find the nearest pharmacy.", "en", False)]   # no second "Okay…"
+    assert order[len(real):] == [("address",), ("said",), ("nearby", "pharmacy"), ("route",)]   # said before the search
+    assert body["reply"].startswith("The nearest pharmacy is Apollo Pharmacy, 60 Feet Road.")
+    assert body["action"]["type"] == "route_offer"
+
+
+def test_without_an_address_they_still_hear_what_is_looked_for(fresh_main, pharmacy_map, monkeypatch):
+    async def map_down(lat, lon):
+        raise VisionError("The map search service isn't answering. Try again in a minute.", 503)
+    monkeypatch.setattr(places, "address", map_down)
+    said = []
+    body = _respond("What is the nearest pharmacy?", "en-IN", said, lat=SINGASANDRA[0], lon=SINGASANDRA[1])
+    assert said[0][0] in assistant.FILLERS["looking"]["en"] and [s[0] for s in said[1:]] == ["Let me find the nearest pharmacy."]
+    assert body["reply"].startswith("The nearest pharmacy is Apollo Pharmacy")
+
+
+def test_hindi_question_gets_hindi_lines(fresh_main, pharmacy_map):
+    said = []
+    body = _respond("पास में दवा की दुकान कहाँ है?", "hi-IN", said, lat=SINGASANDRA[0], lon=SINGASANDRA[1])
+    assert said[0][0] in assistant.FILLERS["looking"]["hi"] and said[0][1:] == ("hi", True)
+    assert said[1:] == [("आप 60 Feet Road, Singasandra पर हैं। सबसे नज़दीकी दवा की दुकान ढूँढ रही हूँ।", "hi", False)]
+    assert body["reply"] == "सबसे नज़दीकी दवा की दुकान Apollo Pharmacy, 60 Feet Road है। वह 420 मीटर दूर है, पैदल लगभग 6 मिनट। चलें?"
+    assert body["reply_language"] == "hi-IN"
+
+
+
+# ---------------------------------------------------------------- the model picks the filler, or none
+def _weather_answer(filler):
+    return Answer(reply="", reply_language="en-IN", status="answered", intent="assistant", scene="", model="gemini",
+                  action={"type": "weather", "title": "Hubballi", "text": "", "phone": "", "starts_at": ""}, filler=filler)
+
+
+@pytest.mark.parametrize("filler,expected", [
+    ("Let me check the weather in Hubballi.", [("Let me check the weather in Hubballi.", "en", True)]),
+    ("", []),        # the model saw no need: nothing is said before the answer
+    ("   ", []),
+])
+def test_the_model_words_the_filler_for_a_lookup_or_leaves_it_out(fresh_main, monkeypatch, filler, expected):
+    async def model(*a, **kw):
+        return _weather_answer(filler)
+
+    async def weather(ans, *a):   # what look_up does with the result: the words, and no action left to apply
+        ans.reply, ans.action = "It's 24 degrees in Hubballi, no rain today.", {}
+    monkeypatch.setattr(main.vision, "answer", model)
+    monkeypatch.setattr(assistant, "look_up", weather)
+    said = []
+    body = _respond("Will it rain in Hubballi today?", "en-IN", said, lat=SINGASANDRA[0], lon=SINGASANDRA[1])
+    assert said == expected
+    assert body["reply"] == "It's 24 degrees in Hubballi, no rain today."
+
+
+def test_an_ordinary_answer_says_no_filler_even_if_the_model_wrote_one(fresh_main, monkeypatch):
+    async def model(*a, **kw):
+        return Answer(reply="A chair, one step ahead.", reply_language="en-IN", status="answered", intent="surroundings",
+                      scene="", model="gemini", filler="Let me look.")
+    monkeypatch.setattr(main.vision, "answer", model)
+    said = []
+    body = _respond("What's in front of me?", "en-IN", said)
+    assert said == [] and body["reply"] == "A chair, one step ahead."
+
+
+def test_filler_is_in_the_schema_but_an_answer_without_it_still_parses():
+    from app import prompts, vision
+    assert "filler" in prompts.ANSWER_SCHEMA["properties"] and "filler" in prompts.ANSWER_SCHEMA["required"]   # strict providers
+    data = {k: "" for k in prompts.ANSWER_SCHEMA["required"]} | {"details": [], "action": {}, "status": "answered"}
+    del data["filler"]
+    assert vision._parse(json.dumps(data), "r1", "gemini").filler == ""
+    assert vision._parse(json.dumps(data | {"filler": "Ek minute."}), "r2", "gemini").filler == "Ek minute."
+
+
+# ---------------------------------------------------------------- walk mode / guide mode, switched by the answer
+def _ans(kind="none", switch="stay", title=""):
+    return Answer(reply="ok", reply_language="en-IN", status="answered", intent="assistant", scene="", model="gemini",
+                  action={"type": kind, "title": title, "text": "", "phone": "", "starts_at": ""}, switch_mode=switch)
+
+
+@pytest.mark.parametrize("kind,switch,mode,expected", [
+    ("nearby", "stay", "walk", "guide"),      # a place offer always waits in guide mode, even if the model forgot
+    ("navigate", "stay", "walk", "guide"),
+    ("nearby", "stay", "guide", None),        # already there
+    ("none", "guide", "walk", "guide"),       # "read this" while walking: the model's call
+    ("none", "walk", "guide", "walk"),        # "which way do I go?" while guiding
+    ("none", "walk", "walk", None),
+    ("none", "stay", "walk", None),           # "what does that bus say?" keeps walking
+    ("none", "", "guide", None),              # an older scripted answer without the field
+    ("nearby", "guide", "paused", None),      # nothing switches while paused or for a one-off question
+    ("none", "walk", "tap", None),
+])
+def test_mode_after_an_answer(kind, switch, mode, expected):
+    assert main.mode_after(_ans(kind, switch), kind, mode) == expected
+
+
+def test_walk_then_a_named_pharmacy_moves_to_guide_mode_and_the_model_knows_the_mode(fresh_main, pharmacy_map, monkeypatch):
+    asked = []
+
+    async def model(question, *a, **kw):
+        asked.append(question)
+        return _ans("nearby", "stay", "Apollo Pharmacy")   # a brand: the model, not the quick path
+    monkeypatch.setattr(main.vision, "answer", model)
+    body = asyncio.run(main.respond("S1", "take me to the nearest Apollo pharmacy", "en-IN", want_audio=False,
+                                    mode="walk", lat=SINGASANDRA[0], lon=SINGASANDRA[1]))
+    assert "[Netra is in walk mode.]" in asked[0]
+    assert body["switch_mode"] == "guide" and body["action"]["type"] == "route_offer"
+    assert body["reply"] == "Apollo Pharmacy, 60 Feet Road is 420 metres away, about 6 minutes on foot. Shall I guide you there?"
+    assert main.detect_trip_command("yes", True, False) == "trip_yes"   # the yes: the phone starts the route in walk mode
+
+
+def test_the_quick_nearest_pharmacy_also_moves_to_guide_mode(fresh_main, pharmacy_map):
+    body = asyncio.run(main.respond("S2", "What is the nearest pharmacy?", "en-IN", want_audio=False, mode="walk",
+                                    lat=SINGASANDRA[0], lon=SINGASANDRA[1]))
+    assert body["switch_mode"] == "guide" and body["action"]["type"] == "route_offer"
+
+
+def test_a_one_off_question_names_no_mode_and_switches_nothing(fresh_main, monkeypatch):
+    asked = []
+
+    async def model(question, *a, **kw):
+        asked.append(question)
+        return _ans("none", "guide")
+    monkeypatch.setattr(main.vision, "answer", model)
+    body = asyncio.run(main.respond("S3", "what is this?", "en-IN", want_audio=False, mode="tap"))
+    assert "mode.]" not in asked[0] and body["switch_mode"] is None
+
+# ---------------------------------------------------------------- the spot they're at, said back
+def test_address_is_looked_up_once_per_spot_and_where_reads_the_same(monkeypatch):
+    calls = []
+
+    async def nominatim(path, params):
+        calls.append(params)
+        return {"name": "", "address": {"road": "60 Feet Road", "suburb": "Singasandra", "city": "Bengaluru"}}
+    monkeypatch.setattr(places, "_nominatim", nominatim)
+    a = asyncio.run(places.address(*SINGASANDRA))
+    assert a == {"name": "", "road": "60 Feet Road", "area": "Singasandra", "city": "Bengaluru"}
+    assert places.spoken_spot(a) == "60 Feet Road, Singasandra"
+    asyncio.run(places.address(12.885581, 77.647331))                     # a step away: same ~10 m square
+    assert len(calls) == 1
+    assert asyncio.run(places.where(*SINGASANDRA)) == (
+        "Map position (can be off by 10 metres): near no named building, road: 60 Feet Road, area: Singasandra, city: Bengaluru.")
+    assert len(calls) == 1                                                # where() uses the same lookup
+    asyncio.run(places.address(12.8890, 77.6500))                         # elsewhere: a new lookup
+    assert len(calls) == 2
+
+
+def test_an_empty_spot(monkeypatch):
+    async def nominatim(path, params):
+        return {"error": "Unable to geocode"}
+    monkeypatch.setattr(places, "_nominatim", nominatim)
+    assert asyncio.run(places.where(1.0, 1.0)) == "The map has nothing recorded at this spot."
+    assert places.spoken_spot(asyncio.run(places.address(1.0, 1.0))) == ""
+    assert places.spoken_spot({"name": "Forum Mall", "road": "", "area": ""}) == "Forum Mall"
+
+
+# ---------------------------------------------------------------- "yes, let's go"
+@pytest.mark.parametrize("said", ["yes", "Yes, let's go.", "okay chalo", "हाँ चलो", "ಹೌದು ಹೋಗೋಣ", "Netra, yes please"])
+def test_yes_in_more_than_one_word_starts_the_offered_route(said):
+    assert main.detect_trip_command(said, True, False) == "trip_yes"
+    assert main.detect_trip_command(said, False, False) is None          # nothing was offered
+
+
+def test_yes_followed_by_another_request_is_not_a_yes():
+    assert main.detect_trip_command("yes but first tell me the time", True, False) is None
+
+
+def test_fillers_vary_and_never_repeat_back_to_back():
+    for kind in assistant.FILLERS:
+        for lang in assistant.LANGS:
+            lines = [assistant.filler(kind, lang) for _ in range(40)]
+            assert set(lines) <= set(assistant.FILLERS[kind][lang]) and len(set(lines)) > 1
+            assert all(x != y for x, y in zip(lines, lines[1:]))
+    assert assistant.filler("wait", "te") in assistant.FILLERS["wait"]["en"]   # an unknown language gets English

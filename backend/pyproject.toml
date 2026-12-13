@@ -15,6 +15,10 @@ dependencies = [
     "lancedb>=0.42.1",
     "ddgs>=9.16.1",
     "httpx2>=2.16",
+    "onnxruntime>=1.32.0",
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+    "pipecat-ai[deepgram,sarvam,silero]>=1.18.0",
 ]
 
 [dependency-groups]
